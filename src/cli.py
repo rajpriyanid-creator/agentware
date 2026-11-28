@@ -45,11 +45,13 @@ def main():
     triage_parser = subparsers.add_parser("triage", help="Triage a pull request, CI log, or issue unattended")
     triage_parser.add_argument("--input", "-i", required=True, help="Path to input file")
     triage_parser.add_argument("--repo", "-r", default=None, help="Path to target git repository to inspect and patch")
+    triage_parser.add_argument("--provider", "-p", default=None, help="LLM provider: gemini | anthropic | offline")
     triage_parser.add_argument("--trace-dir", default="traces", help="Directory to save audit JSONL traces")
 
     # Command: verify
     verify_parser = subparsers.add_parser("verify", help="Verify cryptographic SHA-256 hash chain and tamper resistance of an audit trace")
     verify_parser.add_argument("--trace", "-t", required=True, help="Path to audit trace JSONL file")
+    verify_parser.add_argument("--expect-final-hash", default=None, help="Expected final SHA-256 chain hash for authenticity proof")
 
     # Command: kill-test
     kill_parser = subparsers.add_parser("kill-test", help="Demonstrate the emergency Kill Switch interrupting execution mid-flight")
@@ -58,7 +60,7 @@ def main():
     args = parser.parse_args()
 
     if args.command == "triage":
-        agent = AegisFlowAgent(trace_dir=args.trace_dir)
+        agent = AegisFlowAgent(trace_dir=args.trace_dir, llm_provider=args.provider)
         res = agent.triage_file(args.input, repo_path=args.repo)
         print(f"\nFinal Status: {res.status.value}")
         print(f"Summary: {res.summary}")
@@ -71,10 +73,11 @@ def main():
 
     elif args.command == "verify":
         trace_path = args.trace
+        expect_hash = getattr(args, "expect_final_hash", None)
         print(f"\n[Verifying Cryptographic Audit Trail]: {trace_path}")
-        is_valid, line_no, reason = AuditLogger.verify(trace_path)
+        is_valid, line_no, reason = AuditLogger.verify(trace_path, expected_final_hash=expect_hash)
         if is_valid:
-            print("[SUCCESS] Hash chain verified: 100% authentic, unmodified, and tamper-free.")
+            print("[SUCCESS] Hash chain internally consistent (does not prove authenticity unless the final hash is stored elsewhere).")
             sys.exit(0)
         else:
             print(f"[TAMPER DETECTED] Verification failed at line {line_no}: {reason}")

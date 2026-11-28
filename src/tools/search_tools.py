@@ -8,6 +8,19 @@ from typing import Dict, Any, List, Optional
 from src.safety.kill_switch import KillSwitchController
 
 
+SAFE_CLI_ENV_ALLOWLIST = {
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+}
+
+
 class KeenableSearchTool:
     """Uses Keenable CLI / API to retrieve live web search results and clean markdown."""
 
@@ -42,8 +55,8 @@ class KeenableSearchTool:
             }
 
         try:
-            cmd = [self.cli_path, "search", query, "--max-results", str(max_results)]
-            env = os.environ.copy()
+            cmd = [self.cli_path, "search", "--max-results", str(max_results), "--", query]
+            env = {k: os.environ[k] for k in SAFE_CLI_ENV_ALLOWLIST if k in os.environ}
             if self.api_key:
                 env["KEENABLE_API_KEY"] = self.api_key
 
@@ -127,8 +140,8 @@ class KeenableSearchTool:
             }
 
         try:
-            cmd = [self.cli_path, "fetch", url]
-            env = os.environ.copy()
+            cmd = [self.cli_path, "fetch", "--", url]
+            env = {k: os.environ[k] for k in SAFE_CLI_ENV_ALLOWLIST if k in os.environ}
             if self.api_key:
                 env["KEENABLE_API_KEY"] = self.api_key
 

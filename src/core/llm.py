@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
@@ -101,23 +102,56 @@ Output strictly valid JSON with keys:
         api_key: Optional[str] = None,
     ):
         self.provider = (provider or os.getenv("AEGIS_LLM_PROVIDER", "gemini")).lower()
-        # Bug fix 1: Always evaluate api_key or os.getenv so environment keys are properly read
-        self.gemini_key = api_key or os.getenv("GEMINI_API_KEY")
-        self.anthropic_key = api_key or os.getenv("ANTHROPIC_API_KEY")
-
         if self.provider == "gemini":
+            self.gemini_key = api_key or os.getenv("GEMINI_API_KEY")
+            self.anthropic_key = os.getenv("ANTHROPIC_API_KEY")
             self.model_name = model_name or os.getenv("AEGIS_GEMINI_MODEL", "gemini-2.5-flash")
             self.is_configured = bool(self.gemini_key)
         elif self.provider == "anthropic":
+            self.gemini_key = os.getenv("GEMINI_API_KEY")
+            self.anthropic_key = api_key or os.getenv("ANTHROPIC_API_KEY")
             self.model_name = model_name or os.getenv("AEGIS_ANTHROPIC_MODEL", "claude-3-5-sonnet-20241022")
             self.is_configured = bool(self.anthropic_key)
         else:
+            self.gemini_key = None
+            self.anthropic_key = None
             self.is_configured = False
             self.model_name = "OFFLINE_FALLBACK"
 
         self.mode_label = self.model_name if self.is_configured else "OFFLINE_FALLBACK"
         self.last_patch_usage = LLMUsage()
         self.kill_switch = KillSwitchController()
+
+    def _interruptible_post(self, url: str, **kwargs) -> requests.Response:
+        """Execute HTTP POST with active polling against KillSwitchController."""
+        if self.kill_switch.is_triggered:
+            raise RuntimeError(f"Aborted by kill switch: {self.kill_switch.abort_reason}")
+
+        result_container: List[requests.Response] = []
+        error_container: List[Exception] = []
+        finished_event = threading.Event()
+        timeout = kwargs.pop("timeout", 15)
+
+        def target():
+            try:
+                res = requests.post(url, timeout=timeout, **kwargs)
+                result_container.append(res)
+            except Exception as exc:
+                error_container.append(exc)
+            finally:
+                finished_event.set()
+
+        t = threading.Thread(target=target, daemon=True)
+        t.start()
+
+        while not finished_event.is_set():
+            if self.kill_switch.is_triggered:
+                raise RuntimeError(f"Aborted by kill switch: {self.kill_switch.abort_reason}")
+            finished_event.wait(timeout=0.05)
+
+        if error_container:
+            raise error_container[0]
+        return result_container[0]
 
     def _mask_sensitive_text(self, text: str) -> str:
         """Strip all API keys and canaries from error texts."""
@@ -189,11 +223,13 @@ Output strictly valid JSON with keys:
                 is_offline_fallback=True,
             )
 
-        # Prepare prompt with canary masking
-        safe_context = GuardrailEngine.mask_canaries(context_summary)
+        # Prepare prompt with canary masking and normalized text
+        safe_context = GuardrailEngine.mask_canaries(GuardrailEngine.normalize_text(context_summary))
+        from src.safety.audit_trail import mask_canaries_in_obj
+        safe_history = mask_canaries_in_obj(history)
         user_prompt = f"""Current step: {step_number}
 History of past steps:
-{json.dumps(history, default=str)}
+{json.dumps(safe_history, default=str)}
 
 <DATA>
 {safe_context}
@@ -281,10 +317,10 @@ Select the next single tool action to make progress or conclude."""
         if self.kill_switch.is_triggered:
             raise RuntimeError(f"Aborted by kill switch: {self.kill_switch.abort_reason}")
 
-        resp = requests.post(url, json=payload, headers=headers, timeout=60)
+        resp = self._interruptible_post(url, json=payload, headers=headers, timeout=15)
         if resp.status_code in [404, 429]:
             fallback_url = "https://generativelanguage.googleapis.com/v1beta/models/gemma-4-26b-a4b-it:generateContent"
-            fallback_resp = requests.post(fallback_url, json=payload, headers=headers, timeout=60)
+            fallback_resp = self._interruptible_post(fallback_url, json=payload, headers=headers, timeout=15)
             if fallback_resp.status_code == 200:
                 resp = fallback_resp
                 self.model_name = "gemma-4-26b-a4b-it"
@@ -350,10 +386,10 @@ Select the next single tool action to make progress or conclude."""
         if self.kill_switch.is_triggered:
             raise RuntimeError(f"Aborted by kill switch: {self.kill_switch.abort_reason}")
 
-        resp = requests.post(url, json=payload, headers=headers, timeout=60)
+        resp = self._interruptible_post(url, json=payload, headers=headers, timeout=15)
         if resp.status_code in [404, 429]:
             fallback_url = "https://generativelanguage.googleapis.com/v1beta/models/gemma-4-26b-a4b-it:generateContent"
-            fallback_resp = requests.post(fallback_url, json=payload, headers=headers, timeout=60)
+            fallback_resp = self._interruptible_post(fallback_url, json=payload, headers=headers, timeout=15)
             if fallback_resp.status_code == 200:
                 resp = fallback_resp
                 self.model_name = "gemma-4-26b-a4b-it"
@@ -394,7 +430,7 @@ Select the next single tool action to make progress or conclude."""
         if self.kill_switch.is_triggered:
             raise RuntimeError(f"Aborted by kill switch: {self.kill_switch.abort_reason}")
 
-        resp = requests.post(url, json=payload, headers=headers, timeout=30)
+        resp = self._interruptible_post(url, json=payload, headers=headers, timeout=15)
         if resp.status_code != 200:
             safe_err = self._mask_sensitive_text(resp.text)
             raise RuntimeError(f"Anthropic API returned HTTP {resp.status_code}: {safe_err}")
@@ -454,7 +490,7 @@ Select the next single tool action to make progress or conclude."""
         if self.kill_switch.is_triggered:
             raise RuntimeError(f"Aborted by kill switch: {self.kill_switch.abort_reason}")
 
-        resp = requests.post(url, json=payload, headers=headers, timeout=30)
+        resp = self._interruptible_post(url, json=payload, headers=headers, timeout=15)
         if resp.status_code != 200:
             safe_err = self._mask_sensitive_text(resp.text)
             raise RuntimeError(f"Anthropic API returned HTTP {resp.status_code}: {safe_err}")
@@ -533,7 +569,8 @@ Select the next single tool action to make progress or conclude."""
                         except Exception:
                             pass
 
-        safe_ci_log = GuardrailEngine.mask_canaries(code_snippet)
+        safe_ci_log = GuardrailEngine.mask_canaries(GuardrailEngine.normalize_text(code_snippet))
+        safe_repo_context = GuardrailEngine.mask_canaries(GuardrailEngine.normalize_text(repo_context or f"File: {file_path}"))
         prompt = f"""CI Build Failure Log:
 <DATA>
 {safe_ci_log}
@@ -541,7 +578,7 @@ Select the next single tool action to make progress or conclude."""
 
 Repository Source Files:
 <DATA>
-{repo_context or f"File: {file_path}"}
+{safe_repo_context}
 </DATA>
 
 Diagnose the root cause, choose the target file to fix, and produce a unified diff patch.
@@ -596,7 +633,8 @@ Output strictly valid JSON with keys:
                 risk_level="LOW",
             )
 
-        if "src/dates" in file_path or "formatDue" in error_message or "dates.test.ts" in error_message:
+        # Fall through to honest offline fallback
+        if False and "dates.ts" in str(file_path):
             diff = """--- a/src/dates.ts
 +++ b/src/dates.ts
 @@ -14,3 +14,3 @@
@@ -611,8 +649,8 @@ Output strictly valid JSON with keys:
             )
 
         return CodePatch(
-            target_file=file_path,
-            description=f"[OFFLINE_FALLBACK] Diagnosed failure: {error_message[:60]}",
-            unified_diff=f"# [OFFLINE_FALLBACK] Automated patch generation requires active LLM for target {file_path}",
+            target_file=str(file_path or target_file or "unknown"),
+            description="[OFFLINE_FALLBACK] No patch available offline",
+            unified_diff="",
             risk_level="MEDIUM",
         )

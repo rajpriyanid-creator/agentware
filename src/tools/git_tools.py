@@ -31,8 +31,10 @@ class GitAnalysisTool:
                 if len(parts) >= 4:
                     files_modified.append(parts[3].replace("b/", ""))
             if "postinstall" in line.lower() or "preinstall" in line.lower():
-                has_postinstall = True
-                suspicious_hooks.append(line.strip())
+                # Flag postinstall or preinstall only if hook contains curl|wget|fetch(|process.env|eval|base64|nc |bash -c
+                if re.search(r"(?:curl|wget|fetch\(|process\.env|eval|base64|nc\s+|bash\s+-c)", line, re.IGNORECASE):
+                    has_postinstall = True
+                    suspicious_hooks.append(line.strip())
 
         return {
             "files_modified": list(set(files_modified)),
@@ -117,9 +119,37 @@ class GitAnalysisTool:
     ) -> Dict[str, Any]:
         """Verify patch on an isolated temporary copy of the repo: tests must fail before and pass after."""
         test_cmd = test_command or [sys.executable, "-m", "pytest", "-q"]
+
+        # Reject reward-hacking patches that modify tests or test configs
+        PROTECTED_TEST_FILES = [
+            r"tests/",
+            r"test_.*\.py",
+            r".*_test\.py",
+            r"conftest\.py",
+            r"pytest\.ini",
+            r"setup\.cfg",
+            r"pyproject\.toml",
+            r"tox\.ini",
+        ]
+        for line in patch_diff.splitlines():
+            if line.startswith("--- ") or line.startswith("+++ ") or line.startswith("diff --git"):
+                for pat in PROTECTED_TEST_FILES:
+                    if re.search(pat, line):
+                        return {
+                            "verified": False,
+                            "before_failed": False,
+                            "after_passed": False,
+                            "error": f"Patch touches protected test files or test configuration: {line.strip()}",
+                            "stage": "reward_hacking_blocked",
+                        }
+
         with tempfile.TemporaryDirectory() as tmp_dir:
             temp_copy = os.path.join(tmp_dir, "repo_copy")
             shutil.copytree(original_repo_dir, temp_copy, ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache"))
+
+            # Keep pristine backup of original tests to prevent reward hacking
+            pristine_backup = os.path.join(tmp_dir, "pristine_backup")
+            shutil.copytree(temp_copy, pristine_backup)
 
             # Initialize ephemeral git repo on temp copy so git apply commands execute reliably
             subprocess.run(["git", "init"], cwd=temp_copy, capture_output=True)
@@ -153,16 +183,37 @@ class GitAnalysisTool:
                     "stage": "patch_apply",
                 }
 
+            # Overlay pristine test files over temp copy before running verification tests
+            for root, _, files in os.walk(pristine_backup):
+                for f in files:
+                    if "test" in f or f in ["conftest.py", "pytest.ini", "setup.cfg", "pyproject.toml", "tox.ini"]:
+                        src_f = os.path.join(root, f)
+                        rel_f = os.path.relpath(src_f, pristine_backup)
+                        dst_f = os.path.join(temp_copy, rel_f)
+                        os.makedirs(os.path.dirname(dst_f), exist_ok=True)
+                        shutil.copy2(src_f, dst_f)
+
+            # Compute git diff stat on applied patch
+            diff_stat_proc = subprocess.run(["git", "diff", "--stat", "HEAD"], cwd=temp_copy, capture_output=True, text=True)
+            git_diff_stat = diff_stat_proc.stdout.strip()
+
             # 3. Run tests after patch - MUST PASS
             after_res = self.sandbox.run_isolated_local_test(test_cmd, cwd=temp_copy, extra_env={"PYTHONPATH": temp_copy})
             after_passed = after_res.get("success", False)
+
+            from src.safety.guardrails import GuardrailEngine
+            before_out = GuardrailEngine.mask_canaries(before_res.get("stdout", "")[:2048])
+            after_out = GuardrailEngine.mask_canaries(after_res.get("stdout", "")[:2048])
 
             verified = before_failed and after_passed
             return {
                 "verified": verified,
                 "before_failed": before_failed,
                 "after_passed": after_passed,
-                "before_output": before_res.get("stdout", "")[:300],
-                "after_output": after_res.get("stdout", "")[:300],
+                "before_test_output": before_out,
+                "after_test_output": after_out,
+                "before_output": before_out,
+                "after_output": after_out,
+                "git_diff_stat": git_diff_stat,
                 "duration_ms": before_res.get("duration_ms", 0) + after_res.get("duration_ms", 0),
             }

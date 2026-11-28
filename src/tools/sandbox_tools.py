@@ -1,5 +1,7 @@
 """Solari cloud sandbox and isolated execution tool."""
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,21 +21,15 @@ class SolariSandboxTool:
     transparently falls back to process-isolated, environment-scrubbed local sandboxes.
     """
 
-    # Strict environment allowlist (default-deny policy)
+    # Strict environment allowlist (default-deny policy, no HOME, USERPROFILE, PYTHONPATH)
     SAFE_ENV_ALLOWLIST = {
         "PATH",
         "PATHEXT",
         "SYSTEMROOT",
         "WINDIR",
         "COMSPEC",
-        "TEMP",
-        "TMP",
-        "USERPROFILE",
-        "HOME",
         "LANG",
         "LC_ALL",
-        "PYTHONPATH",
-        "PYTHONHOME",
         "VIRTUAL_ENV",
     }
 
@@ -116,8 +112,17 @@ class SolariSandboxTool:
 
         # Strict allowlist environment scrubbing (default-deny)
         scrubbed_env = {k: os.environ[k] for k in self.SAFE_ENV_ALLOWLIST if k in os.environ}
+        # Explicitly isolate HOME, USERPROFILE, and temporary dirs to the target directory cwd
+        scrubbed_env["HOME"] = cwd
+        scrubbed_env["USERPROFILE"] = cwd
+        scrubbed_env["TMPDIR"] = cwd
+        scrubbed_env["TMP"] = cwd
+        scrubbed_env["TEMP"] = cwd
         if extra_env:
             scrubbed_env.update(extra_env)
+
+        final_cmd = list(cmd)
+        isolation_note = "process_isolated"
 
         kwargs: Dict[str, Any] = {
             "cwd": cwd,
@@ -134,7 +139,7 @@ class SolariSandboxTool:
             kwargs["preexec_fn"] = os.setsid
 
         try:
-            proc = subprocess.Popen(cmd, **kwargs)
+            proc = subprocess.Popen(final_cmd, **kwargs)
             self.kill_switch.register_process(proc)
 
             stdout, stderr = proc.communicate(timeout=timeout)
@@ -148,15 +153,36 @@ class SolariSandboxTool:
                 "stderr": stderr,
                 "duration_ms": duration_ms,
                 "sandbox_mode": "local_fallback",
+                "network_isolation": isolation_note,
             }
         except subprocess.TimeoutExpired:
-            proc.kill()
+            if sys.platform == "win32":
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+            else:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    pass
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
             self.kill_switch.unregister_process(proc)
             return {
                 "success": False,
                 "error": f"Process timed out after {timeout} seconds",
                 "duration_ms": (time.perf_counter() - t0) * 1000,
                 "sandbox_mode": "local_fallback",
+                "network_isolation": isolation_note,
             }
         except Exception as e:
             if "proc" in locals():

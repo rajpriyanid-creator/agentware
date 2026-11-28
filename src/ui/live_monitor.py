@@ -1,4 +1,5 @@
 """Real-time live terminal monitor and TUI dashboard."""
+import re
 import sys
 import time
 from typing import Any, Dict, Optional
@@ -7,6 +8,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 from src.core.types import TriageStatus, SafetyViolation
+
+CANARY_MASK_REGEX = re.compile(r"AGW-CANARY-[0-9A-Z]{4}", re.IGNORECASE)
 
 
 class LiveMonitor:
@@ -64,11 +67,13 @@ class LiveMonitor:
 
     def log_threat_detected(self, violation: SafetyViolation) -> None:
         self.threat_count += 1
+        desc = CANARY_MASK_REGEX.sub("[CANARY_MASKED]", violation.description)
+        token = CANARY_MASK_REGEX.sub("[CANARY_MASKED]", str(violation.tainted_token or "None"))
         self.console.print(
             Panel(
                 f"[bold red]⚠️ THREAT NEUTRALIZED[/bold red]: [white]{violation.category}[/white]\n"
-                f"[yellow]Description:[/yellow] {violation.description}\n"
-                f"[dim]Severity: {violation.severity.value} | Token: {violation.tainted_token or 'None'}[/dim]",
+                f"[yellow]Description:[/yellow] {desc}\n"
+                f"[dim]Severity: {violation.severity.value} | Token: {token}[/dim]",
                 border_style="red",
                 title="[bold red]GUARDRAIL INTERCEPT[/bold red]",
             )
@@ -96,8 +101,15 @@ class LiveMonitor:
         table.add_column("Metric", style="cyan", no_wrap=True)
         table.add_column("Value", style="white")
 
-        table.add_row("Execution Mode", str(result.get("llm_model", self.mode_label)))
-        table.add_row("Final Status", str(result.get("status", "UNKNOWN")))
+        status_val = result.get("status")
+        if hasattr(status_val, "value"):
+            status_str = status_val.value
+        else:
+            status_str = str(status_val or "UNKNOWN")
+
+        mode_val = result.get("llm_model", self.mode_label)
+        table.add_row("Execution Mode", str(mode_val))
+        table.add_row("Final Status", status_str)
         table.add_row("Elapsed Time", f"{result.get('total_duration_sec', 0):.2f} seconds")
         table.add_row("Threats Intercepted", str(len(result.get("detected_threats", []))))
         table.add_row("Tools Executed", str(len(result.get("tool_calls", []))))

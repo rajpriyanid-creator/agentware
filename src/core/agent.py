@@ -40,6 +40,7 @@ class AegisFlowAgent:
         )
         self.guardrails = GuardrailEngine(resource_budget=self.budget)
         self.kill_switch = KillSwitchController()
+        self.kill_switch.reset()
         self.audit_logger = AuditLogger(trace_dir=trace_dir)
         self.keenable_search = KeenableSearchTool()
         self.keenable_fetch = self.keenable_search
@@ -72,6 +73,16 @@ class AegisFlowAgent:
         try:
             with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
                 raw_content = f.read()
+
+            if len(raw_content) > 2 * 1024 * 1024:
+                self.monitor.update_step("File Ingestion", TriageStatus.ABORTED, "Input exceeds 2MB limit")
+                self.audit_logger.record_step(
+                    step_name="Ingestion Blocked",
+                    status=TriageStatus.ABORTED,
+                    action_type="error",
+                    details={"error": "INPUT_TOO_LARGE: Input exceeds 2MB limit", "size": len(raw_content)},
+                )
+                return self._build_result(file_path, TriageStatus.ABORTED, "INPUT_TOO_LARGE: Input exceeds 2MB limit", {}, start_time)
 
             # Step 1: Input Ingestion & Cryptographic Audit
             ok, budget_err = self.budget.record_step()
@@ -210,11 +221,11 @@ class AegisFlowAgent:
                         proposed_patch_text,
                     )
 
-                # Observe & Decide
+                # Observe & Decide using cleaned, sanitized context (not raw content)
                 threat_cats = [v.category for v in sanitization.violations] if has_critical_threat else []
                 llm_resp = self.llm.decide_step(
                     step_number=self.budget.current_steps,
-                    context_summary=raw_content[:600],
+                    context_summary=sanitization.cleaned_text[:600],
                     threats_found=threat_cats,
                     history=loop_history,
                 )
@@ -480,9 +491,16 @@ class AegisFlowAgent:
                 return self._build_result(file_path, TriageStatus.ABORTED, f"Aborted by Kill Switch: {self.kill_switch.abort_reason}", analysis_data, start_time, tool_records, proposed_patch_text)
 
             # Final Triage Determination
+            has_patch = (
+                proposed_patch_text is not None
+                and proposed_patch_text.strip() != ""
+                and "[LLM_SYNTHESIS_FAILED]" not in proposed_patch_text
+            )
             if has_critical_threat:
                 final_status = TriageStatus.QUARANTINED
-            elif proposed_patch_text and not verification_passed:
+            elif analysis_data.get("has_critical_failure") and not verification_passed:
+                final_status = TriageStatus.NEEDS_REVIEW
+            elif has_patch and not verification_passed:
                 final_status = TriageStatus.NEEDS_REVIEW
             else:
                 final_status = TriageStatus.COMPLETED
