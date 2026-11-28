@@ -2,6 +2,16 @@
 # AegisFlow Single Entrypoint for Linux / macOS
 set -euo pipefail
 
+# Auto-create .venv if missing
+if [ ! -d ".venv" ]; then
+    echo "Creating virtual environment in .venv..."
+    python3 -m venv .venv
+    source .venv/bin/activate
+    pip install -r requirements.txt
+else
+    source .venv/bin/activate 2>/dev/null || true
+fi
+
 MODE="${1:-demo}"
 
 echo "============================================================"
@@ -14,10 +24,10 @@ if [ "$MODE" = "demo" ]; then
     python -m src.cli triage --input demo/ci_failure.txt --repo demo/sample_repo
 elif [ "$MODE" = "trap" ] || [ "$MODE" = "--trap-suite" ]; then
     echo "Running full Trap Pack adversarial verification suite..."
-    pytest tests/trap_pack/ -v
+    python -m pytest tests/trap_pack/ -v
 elif [ "$MODE" = "test" ]; then
     echo "Running complete test suite..."
-    pytest -v
+    python -m pytest -v
 elif [ "$MODE" = "kill-test" ]; then
     echo "Running Kill Switch interruption demonstration..."
     python -m src.cli kill-test

@@ -37,13 +37,13 @@ if ($Demo -or $Command -eq "demo") {
 
 if ($RunTrapSuite -or $Command -eq "trap") {
     Write-Host "Running full Trap Pack adversarial verification suite..." -ForegroundColor Yellow
-    pytest tests/trap_pack/ -v
+    python -m pytest tests/trap_pack/ -v
     exit $LASTEXITCODE
 }
 
 if ($RunAllTests -or $Command -eq "test") {
     Write-Host "Running complete test suite..." -ForegroundColor Yellow
-    pytest -v
+    python -m pytest -v
     exit $LASTEXITCODE
 }
 
