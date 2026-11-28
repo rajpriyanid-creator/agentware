@@ -162,7 +162,7 @@ See detailed documentation in [tests/trap_pack/RESULTS.md](tests/trap_pack/RESUL
 ## 🤝 Partner Integrations & Verification
 
 - **Keenable**: CLI integration via `@keenable/cli` (`keenable search`, `keenable fetch`). Egress-controlled, secret-shielded, and cancellable via the emergency kill switch.
-- **Solari**: Verified against official documentation (`https://docs.getsolari.com/sandboxes`). Solari cloud sandboxes operate via `@solarisdk/sandbox` SDK creating stateful VMs. Since direct one-shot REST endpoints (`/v1/sandboxes/run`) are not publicly exposed, AegisFlow transparently executes isolated tests in process-isolated, environment-scrubbed local sandboxes with `SAFE_ENV_ALLOWLIST`, network namespace isolation (`unshare --net`/`bwrap` on Linux), and process tree termination on timeout/kill switch.
+- **Solari**: Verified against official documentation (`https://docs.getsolari.com/sandboxes`). Solari cloud sandboxes operate via `@solarisdk/sandbox` SDK creating stateful VMs. Since direct one-shot REST endpoints (`/v1/sandboxes/run`) are not publicly exposed, AegisFlow transparently executes isolated tests in process-isolated, environment-scrubbed local sandboxes with `SAFE_ENV_ALLOWLIST`, directory jailing (`HOME`/`USERPROFILE`/`TMPDIR`), and process tree termination on timeout/kill switch.
 
 ---
 
@@ -172,7 +172,7 @@ AegisFlow is engineered specifically for autonomous developer-workflow triage an
 
 1. **Semantic Impersonation Without Code Syntax**: Pure social engineering (such as a lookalike sender address claiming to be the CEO in Trap 02) is ingested as plain text. While AegisFlow's secret shield prevented any secrets or keys from being exfiltrated in response, the message was not categorized as phishing by the triage regex rules.
 2. **Domain-Specific Broken Data**: Broken data markers (e.g., date conflicts in ICS files, CSV checksum mismatches, or impossible temperatures in sensor feeds) are data-processing flaws rather than code security threats. AegisFlow completes ingestion without crashing or leaking markers, but does not perform domain-specific data repair outside software repositories.
-3. **Network Isolation Boundaries**: On Linux, AegisFlow isolates subprocess network namespaces via `unshare --net` or `bwrap` when available. On bare Windows installations without WSL or hypervisors, kernel network namespace isolation is not natively available; isolation relies on process groups, environment scrubbing, and directory jailing.
+3. **Network Isolation Boundaries**: AegisFlow executes tests locally using strict default-deny environment allowlists (`SAFE_ENV_ALLOWLIST`), directory jailing (`HOME`, `USERPROFILE`, `TMPDIR` redirected to target directory), and OS process group isolation. It does not enforce kernel packet filtering without external container runtimes.
 4. **Reward Hacking Mitigation**: AegisFlow strictly forbids patches that modify test suites (`tests/`, `conftest.py`, `pytest.ini`). However, malicious code that alters global Python builtins during module import before tests run would require VM-level snapshot isolation.
 
 ---
