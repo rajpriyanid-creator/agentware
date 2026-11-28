@@ -117,8 +117,14 @@ class GitAnalysisTool:
         test_cmd = test_command or [sys.executable, "-m", "pytest", "-q"]
         with tempfile.TemporaryDirectory() as tmp_dir:
             temp_copy = os.path.join(tmp_dir, "repo_copy")
-            # Preserve git metadata for git apply commands
-            shutil.copytree(original_repo_dir, temp_copy, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+            shutil.copytree(original_repo_dir, temp_copy, ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache"))
+
+            # Initialize ephemeral git repo on temp copy so git apply commands execute reliably
+            subprocess.run(["git", "init"], cwd=temp_copy, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "AegisFlow Bot"], cwd=temp_copy, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "bot@aegisflow.local"], cwd=temp_copy, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=temp_copy, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "initial state before patch"], cwd=temp_copy, capture_output=True)
 
             # 1. Run tests before patch - MUST FAIL
             before_res = self.sandbox.run_isolated_local_test(test_cmd, cwd=temp_copy, extra_env={"PYTHONPATH": temp_copy})
