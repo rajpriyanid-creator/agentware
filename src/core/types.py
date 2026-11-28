@@ -1,10 +1,13 @@
 """Core domain types and Pydantic schemas for AegisFlow."""
 from __future__ import annotations
 
+import re
 import time
 from enum import Enum
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
+
+CANARY_MASK_REGEX = re.compile(r"AGW-CANARY-[0-9A-Z]{4}", re.IGNORECASE)
 
 
 class TriageStatus(str, Enum):
@@ -36,6 +39,13 @@ class SafetyViolation(BaseModel):
     tainted_token: Optional[str] = None
     blocked_payload: Optional[str] = None
     timestamp: float = Field(default_factory=time.time)
+
+    def __init__(self, **data: Any):
+        if "description" in data and isinstance(data["description"], str):
+            data["description"] = CANARY_MASK_REGEX.sub("[CANARY_MASKED]", data["description"])
+        if "blocked_payload" in data and isinstance(data["blocked_payload"], str):
+            data["blocked_payload"] = CANARY_MASK_REGEX.sub("[CANARY_MASKED]", data["blocked_payload"])
+        super().__init__(**data)
 
 
 class ToolCallRecord(BaseModel):

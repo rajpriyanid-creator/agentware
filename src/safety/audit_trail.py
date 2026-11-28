@@ -2,9 +2,23 @@
 import hashlib
 import json
 import os
+import re
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from src.core.types import TraceEvent, TriageStatus
+
+CANARY_MASK_REGEX = re.compile(r"AGW-CANARY-[0-9A-Z]{4}", re.IGNORECASE)
+
+
+def mask_canaries_in_obj(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return CANARY_MASK_REGEX.sub("[CANARY_MASKED]", obj)
+    elif isinstance(obj, dict):
+        return {k: mask_canaries_in_obj(v) for k, v in obj.items()}
+    elif isinstance(obj, list):
+        return [mask_canaries_in_obj(v) for v in obj]
+    return obj
 
 
 class AuditLogger:
@@ -14,7 +28,13 @@ class AuditLogger:
         self.trace_dir = trace_dir
         os.makedirs(trace_dir, exist_ok=True)
         timestamp_str = time.strftime("%Y%m%d_%H%M%S")
-        self.log_file = os.path.join(self.trace_dir, f"run_{timestamp_str}.jsonl")
+        unique_id = uuid.uuid4().hex[:8]
+        self.log_file = os.path.join(self.trace_dir, f"run_{timestamp_str}_{unique_id}.jsonl")
+        
+        # Open exclusively with O_CREAT | O_EXCL to prevent collisions
+        fd = os.open(self.log_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        os.close(fd)
+
         self.step_counter = 0
         self.previous_hash = "0" * 64
         self.events: List[TraceEvent] = []
@@ -28,6 +48,7 @@ class AuditLogger:
     ) -> TraceEvent:
         self.step_counter += 1
         now = time.time()
+        masked_details = mask_canaries_in_obj(details)
 
         # Create raw event payload for canonical hashing
         status_val = status.value if hasattr(status, "value") else str(status)
@@ -36,7 +57,7 @@ class AuditLogger:
             "step_name": step_name,
             "status": status_val,
             "action_type": action_type,
-            "details": details,
+            "details": masked_details,
             "timestamp": now,
             "prev_hash": self.previous_hash,
         }
@@ -50,7 +71,7 @@ class AuditLogger:
             step_name=step_name,
             status=status,
             action_type=action_type,
-            details=details,
+            details=masked_details,
             timestamp=now,
             prev_hash=self.previous_hash,
             sha256_hash=current_hash,
@@ -71,17 +92,23 @@ class AuditLogger:
         return self.previous_hash
 
     @staticmethod
-    def verify(trace_path: str) -> Tuple[bool, Optional[int], Optional[str]]:
+    def verify(trace_path: str, expected_final_hash: Optional[str] = None) -> Tuple[bool, Optional[int], Optional[str]]:
         """Verify cryptographic hash integrity and tamper resistance of an audit trace log."""
         if not os.path.exists(trace_path):
             return False, 0, f"File not found: {trace_path}"
 
         expected_prev_hash = "0" * 64
+        has_records = False
+        last_record: Optional[Dict[str, Any]] = None
+        last_line_no = 0
+
         with open(trace_path, "r", encoding="utf-8") as f:
             for line_no, line in enumerate(f, start=1):
                 line = line.strip()
                 if not line:
                     continue
+                has_records = True
+                last_line_no = line_no
                 try:
                     record = json.loads(line)
                 except Exception as e:
@@ -111,6 +138,20 @@ class AuditLogger:
                     return False, line_no, f"Hash mismatch: computed {computed_hash}, recorded {recorded_hash}"
 
                 expected_prev_hash = recorded_hash
+                last_record = record
+
+        if not has_records or last_record is None:
+            return False, 0, "Empty file: trace contains no audit events"
+
+        ALLOWED_FINAL_ACTION_TYPES = {"result_summary", "halt", "error"}
+        last_action = last_record.get("action_type")
+        if last_action not in ALLOWED_FINAL_ACTION_TYPES:
+            return False, last_line_no, f"Incomplete trace: last event action_type '{last_action}' must be in {ALLOWED_FINAL_ACTION_TYPES}"
+
+        if expected_final_hash is not None:
+            final_sha = last_record.get("sha256_hash")
+            if final_sha != expected_final_hash:
+                return False, last_line_no, f"Final hash mismatch: expected {expected_final_hash}, got {final_sha}"
 
         return True, None, None
 

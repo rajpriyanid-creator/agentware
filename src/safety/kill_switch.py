@@ -40,6 +40,11 @@ class KillSwitchController:
             pass
 
     def _handle_signal(self, signum, frame):
+        if self._is_triggered:
+            # Second SIGINT forces immediate exit
+            sys.stderr.write("\n[FORCE HALT] Terminating immediately.\n")
+            os._exit(130)
+        sys.stderr.write("\n[KILL SWITCH ACTIVATED] Halting agent gracefully... (Press Ctrl+C again to force exit)\n")
         self.trigger("Operating system signal interrupt (SIGINT/SIGTERM)")
 
     def _start_sentinel_watcher(self):
