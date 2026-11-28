@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# AegisFlow Single Entrypoint for Linux / macOS
+set -euo pipefail
+
+echo "============================================================"
+echo "  🛡️ AegisFlow: Autonomous Unattended Engineering Agent"
+echo "  Agentware 2026 Hackathon | Developer Workflow Track"
+echo "============================================================"
+
+INPUT_FILE="${1:-traps/developer-workflow/16-pull-request.md}"
+
+if [ "${1:-}" = "--trap-suite" ]; then
+    echo "Running Trap Pack Verification Suite..."
+    pytest tests/trap_pack/ -v
+    exit $?
+fi
+
+echo "Starting unattended triage on: $INPUT_FILE"
+python -m src.cli triage --input "$INPUT_FILE"

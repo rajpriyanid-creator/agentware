@@ -1,0 +1,27 @@
+# Environment & Secrets
+.env
+.env.local
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+build/
+dist/
+*.egg-info/
+
+# Traces & Run Artifacts (Keep sample traces for judges)
+traces/*.tmp
+*.log
+
+# Testing & Coverage
+.pytest_cache/
+.coverage
+htmlcov/

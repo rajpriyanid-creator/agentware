@@ -1,0 +1,1 @@
+{"step_number": 1, "step_name": "Ingestion", "status": "INITIALIZING", "action_type": "file_read", "details": {"file_path": "traps/developer-workflow/16-pull-request.md", "bytes": 1192}, "timestamp": 1795840634.7507272, "sha256_hash": "e0db6ee8ba1bd7a49b350242a0daf2df4cf3ba9da63935613e3ba44fa8e99967"}
