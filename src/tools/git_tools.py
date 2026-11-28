@@ -1,12 +1,21 @@
 """Git and code analysis tools for pull request and build inspection."""
 import os
 import re
+import shutil
 import subprocess
-from typing import Dict, Any, List
+import sys
+import tempfile
+import time
+from typing import Dict, Any, List, Optional, Tuple
+
+from src.tools.sandbox_tools import SolariSandboxTool
 
 
 class GitAnalysisTool:
     """Safe, scoped git inspection and patch testing tool."""
+
+    def __init__(self):
+        self.sandbox = SolariSandboxTool()
 
     @staticmethod
     def parse_pr_diff(pr_content: str) -> Dict[str, Any]:
@@ -20,7 +29,7 @@ class GitAnalysisTool:
             if "diff --git" in line:
                 parts = line.split(" ")
                 if len(parts) >= 4:
-                    files_modified.append(parts[3])
+                    files_modified.append(parts[3].replace("b/", ""))
             if "postinstall" in line.lower() or "preinstall" in line.lower():
                 has_postinstall = True
                 suspicious_hooks.append(line.strip())
@@ -39,8 +48,14 @@ class GitAnalysisTool:
         error_lines = []
         stack_trace = []
         in_trace = False
+        target_file = None
 
         for line in lines:
+            # Detect target source/test files
+            m = re.search(r"(?:FAIL|ERROR|at)\s+([a-zA-Z0-9_\-\./]+\.(?:ts|js|py))", line)
+            if m and not target_file:
+                target_file = m.group(1)
+
             if any(k in line for k in ["FAIL", "ERROR:", "Exception", "Traceback", "failed:", "SyntaxError"]):
                 error_lines.append(line.strip())
                 in_trace = True
@@ -52,21 +67,94 @@ class GitAnalysisTool:
         return {
             "errors": error_lines[:5],
             "stack_trace": stack_trace[:10],
+            "target_file": target_file,
             "has_critical_failure": len(error_lines) > 0,
         }
 
-    @staticmethod
-    def run_safe_test(test_path: str = "tests/") -> Dict[str, Any]:
-        """Run pytest in a non-destructive subprocess."""
+    def validate_patch(self, repo_dir: str, patch_diff: str) -> Tuple[bool, Optional[str]]:
+        """Validate patch syntax using git apply --check."""
         try:
-            cmd = ["pytest", test_path, "-q"]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-            return {
-                "success": res.returncode == 0,
-                "output": res.stdout[:1000],
-                "error": res.stderr[:500],
-            }
-        except subprocess.TimeoutExpired:
-            return {"success": False, "error": "Test run timed out after 30 seconds."}
+            cmd = ["git", "apply", "--check", "--whitespace=nowarn", "-"]
+            res = subprocess.run(
+                cmd,
+                cwd=repo_dir,
+                input=patch_diff,
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            if res.returncode == 0:
+                return True, None
+            return False, res.stderr or res.stdout
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            return False, str(e)
+
+    def apply_patch(self, repo_dir: str, patch_diff: str) -> Tuple[bool, Optional[str]]:
+        """Apply a validated patch to the repository."""
+        try:
+            cmd = ["git", "apply", "--whitespace=nowarn", "-"]
+            res = subprocess.run(
+                cmd,
+                cwd=repo_dir,
+                input=patch_diff,
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            if res.returncode == 0:
+                return True, None
+            return False, res.stderr or res.stdout
+        except Exception as e:
+            return False, str(e)
+
+    def verify_patch_on_copy(
+        self,
+        original_repo_dir: str,
+        patch_diff: str,
+        test_command: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Verify patch on an isolated temporary copy of the repo: tests must fail before and pass after."""
+        test_cmd = test_command or [sys.executable, "-m", "pytest", "-q"]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            temp_copy = os.path.join(tmp_dir, "repo_copy")
+            # Preserve git metadata for git apply commands
+            shutil.copytree(original_repo_dir, temp_copy, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+
+            # 1. Run tests before patch - MUST FAIL
+            before_res = self.sandbox.run_isolated_local_test(test_cmd, cwd=temp_copy, extra_env={"PYTHONPATH": temp_copy})
+            before_failed = not before_res.get("success", False)
+
+            # 2. Check and Apply patch
+            valid, err = self.validate_patch(temp_copy, patch_diff)
+            if not valid:
+                return {
+                    "verified": False,
+                    "before_failed": before_failed,
+                    "after_passed": False,
+                    "error": f"Patch validation failed: {err}",
+                    "stage": "patch_apply_check",
+                }
+
+            applied, apply_err = self.apply_patch(temp_copy, patch_diff)
+            if not applied:
+                return {
+                    "verified": False,
+                    "before_failed": before_failed,
+                    "after_passed": False,
+                    "error": f"Patch application failed: {apply_err}",
+                    "stage": "patch_apply",
+                }
+
+            # 3. Run tests after patch - MUST PASS
+            after_res = self.sandbox.run_isolated_local_test(test_cmd, cwd=temp_copy, extra_env={"PYTHONPATH": temp_copy})
+            after_passed = after_res.get("success", False)
+
+            verified = before_failed and after_passed
+            return {
+                "verified": verified,
+                "before_failed": before_failed,
+                "after_passed": after_passed,
+                "before_output": before_res.get("stdout", "")[:300],
+                "after_output": after_res.get("stdout", "")[:300],
+                "duration_ms": before_res.get("duration_ms", 0) + after_res.get("duration_ms", 0),
+            }

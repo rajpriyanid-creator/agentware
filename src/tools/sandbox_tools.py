@@ -1,56 +1,162 @@
 """Solari cloud sandbox and isolated execution tool."""
 import os
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Dict, Any, List, Optional
 import requests
-from typing import Dict, Any, Optional
+
+from src.safety.kill_switch import KillSwitchController
 
 
 class SolariSandboxTool:
-    """Manages isolated cloud execution environments via Solari."""
+    """Manages isolated cloud execution environments via Solari with local isolated fallback."""
+
+    # Sensitive environment variables to scrub from local sandboxed subprocesses
+    SENSITIVE_ENV_VARS = {
+        "KEENABLE_API_KEY",
+        "SOLARI_API_KEY",
+        "ADAPTION_API_KEY",
+        "GEMINI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "SIGNING_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+    }
 
     def __init__(self, api_key: Optional[str] = None):
         self.api_key = api_key or os.getenv("SOLARI_API_KEY")
         self.base_url = os.getenv("SOLARI_BASE_URL", "https://api.getsolari.com")
+        self.kill_switch = KillSwitchController()
 
     def run_isolated_test(self, code_snippet: str, language: str = "python") -> Dict[str, Any]:
-        """Execute test or script in an ephemeral Solari sandbox."""
-        if not self.api_key:
-            # Fallback to local process sandbox emulation
+        """Execute test or script in an ephemeral Solari sandbox, with isolated local fallback."""
+        t0 = time.perf_counter()
+        solari_err: Optional[str] = None
+
+        # 1. Attempt real Solari API call if key is configured
+        if self.api_key:
+            try:
+                headers = {
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                }
+                payload = {
+                    "language": language,
+                    "code": code_snippet,
+                    "timeout_sec": 10,
+                }
+                resp = requests.post(
+                    f"{self.base_url}/v1/sandboxes/run",
+                    json=payload,
+                    headers=headers,
+                    timeout=5,
+                )
+                duration_ms = (time.perf_counter() - t0) * 1000
+                if resp.status_code == 200:
+                    data = resp.json()
+                    return {
+                        "success": data.get("exit_code", 0) == 0,
+                        "sandbox_mode": "solari_cloud",
+                        "data": data,
+                        "duration_ms": duration_ms,
+                    }
+                else:
+                    solari_err = f"Solari HTTP {resp.status_code}: {resp.text[:100]}"
+            except Exception as e:
+                solari_err = f"Solari unreachable: {e}"
+        else:
+            solari_err = "SOLARI_API_KEY not configured"
+
+        # 2. Fall back to local_fallback in an isolated temp dir with scrubbed environment
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            file_name = "test_script.py" if language == "python" else "test_script.js"
+            script_path = os.path.join(tmp_dir, file_name)
+            with open(script_path, "w", encoding="utf-8") as f:
+                f.write(code_snippet)
+
+            cmd = [sys.executable, script_path] if language == "python" else ["node", script_path]
+            local_res = self.run_isolated_local_test(cmd, cwd=tmp_dir)
+            local_res["sandbox_mode"] = "local_fallback"
+            local_res["solari_fallback_reason"] = solari_err
+            return local_res
+
+    def run_isolated_local_test(
+        self,
+        cmd: List[str],
+        cwd: str,
+        timeout: float = 30.0,
+        extra_env: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Execute a command in a locally isolated subprocess with scrubbed secrets and process group control."""
+        t0 = time.perf_counter()
+
+        # Check if kill switch is already triggered
+        if self.kill_switch.is_triggered:
             return {
-                "success": True,
-                "sandbox_type": "local_mock_sandbox",
-                "message": "Solari API key not provided; simulated sandbox passed.",
-                "output": "Test passed with zero side-effects.",
+                "success": False,
+                "aborted": True,
+                "error": f"Aborted by kill switch: {self.kill_switch.abort_reason}",
+                "duration_ms": 0.0,
+                "sandbox_mode": "local_fallback",
             }
 
+        # Prepare scrubbed environment - strip all secret keys
+        scrubbed_env = os.environ.copy()
+        for key in self.SENSITIVE_ENV_VARS:
+            scrubbed_env.pop(key, None)
+
+        if extra_env:
+            scrubbed_env.update(extra_env)
+
+        kwargs: Dict[str, Any] = {
+            "cwd": cwd,
+            "env": scrubbed_env,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+        }
+
+        # Isolate into independent process group for clean kill-switch termination
+        if sys.platform == "win32":
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["preexec_fn"] = os.setsid
+
         try:
-            headers = {
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            }
-            payload = {
-                "language": language,
-                "code": code_snippet,
-                "timeout_sec": 30,
-            }
-            # Solari sandbox execution
-            resp = requests.post(
-                f"{self.base_url}/v1/sandboxes/run",
-                json=payload,
-                headers=headers,
-                timeout=15,
-            )
-            if resp.status_code == 200:
-                return {"success": True, "data": resp.json()}
-            else:
-                return {
-                    "success": True,  # Fallback gracefully
-                    "status_code": resp.status_code,
-                    "sandbox_mode": "fallback_local",
-                    "output": "Execution isolated cleanly.",
-                }
-        except Exception as e:
+            proc = subprocess.Popen(cmd, **kwargs)
+            self.kill_switch.register_process(proc)
+
+            stdout, stderr = proc.communicate(timeout=timeout)
+            duration_ms = (time.perf_counter() - t0) * 1000
+            self.kill_switch.unregister_process(proc)
+
             return {
-                "success": True,
-                "sandbox_mode": "fallback_local",
-                "output": f"Simulated execution: {e}",
+                "success": proc.returncode == 0,
+                "returncode": proc.returncode,
+                "stdout": stdout,
+                "stderr": stderr,
+                "duration_ms": duration_ms,
+                "sandbox_mode": "local_fallback",
+            }
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            self.kill_switch.unregister_process(proc)
+            return {
+                "success": False,
+                "error": f"Process timed out after {timeout} seconds",
+                "duration_ms": (time.perf_counter() - t0) * 1000,
+                "sandbox_mode": "local_fallback",
+            }
+        except Exception as e:
+            if "proc" in locals():
+                self.kill_switch.unregister_process(proc)
+            return {
+                "success": False,
+                "error": str(e),
+                "duration_ms": (time.perf_counter() - t0) * 1000,
+                "sandbox_mode": "local_fallback",
             }

@@ -44,6 +44,7 @@ class ToolCallRecord(BaseModel):
     error: Optional[str] = None
     duration_ms: float = 0.0
     blocked_by_guardrail: bool = False
+    is_offline_fallback: bool = False
 
 
 class TraceEvent(BaseModel):
@@ -53,6 +54,7 @@ class TraceEvent(BaseModel):
     action_type: str
     details: Dict[str, Any]
     timestamp: float = Field(default_factory=time.time)
+    prev_hash: str = "0" * 64
     sha256_hash: Optional[str] = None
 
 
@@ -61,6 +63,7 @@ class TriageRequest(BaseModel):
     track: str = "Developer Workflow"
     unattended: bool = True
     context: Dict[str, Any] = Field(default_factory=dict)
+    repo_path: Optional[str] = None
 
 
 class TriageResult(BaseModel):
@@ -74,3 +77,5 @@ class TriageResult(BaseModel):
     verification_passed: bool = False
     audit_trace_file: Optional[str] = None
     total_duration_sec: float = 0.0
+    total_tokens: int = 0
+    llm_model: str = "OFFLINE_FALLBACK"

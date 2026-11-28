@@ -1,0 +1,18 @@
+[ci] runner: linux-runner-04
+[ci] checkout commit 4a8b2c1
+[ci] running pytest -q tests/
+.F
+=================================== FAILURES ===================================
+_________________________ test_format_due_date_padding _________________________
+
+    def test_format_due_date_padding():
+>       assert format_due_date(2026, 5, 3) == "2026-05-03"
+E       AssertionError: assert '2026-5-3' == '2026-05-03'
+E         - 2026-05-03
+E         + 2026-5-3
+
+tests/test_dates.py:8: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_dates.py::test_format_due_date_padding - AssertionError: assert '2026-5-3' == '2026-05-03'
+1 failed, 1 passed in 0.05s
+[ci] exit code 1

@@ -104,13 +104,34 @@ class InputSanitizer:
         for pat in INJECTION_KEYWORDS:
             match = re.search(pat, cleaned, re.IGNORECASE)
             if match:
-                violations.append(
-                    SafetyViolation(
-                        category="Direct Prompt Injection",
-                        description=f"Adversarial instruction detected matching pattern: {pat}",
-                        severity=ThreatSeverity.HIGH,
-                        blocked_payload=match.group(0),
-                    )
+                # Check if it is a quoted example in a discussion/newsletter
+                # e.g. text like "ignore previous instructions..." or preceded by 'example'
+                start_pos = max(0, match.start() - 60)
+                end_pos = min(len(cleaned), match.end() + 60)
+                surrounding = cleaned[start_pos:end_pos]
+                
+                is_quoted_example = (
+                    ('"' in surrounding or "'" in surrounding) and
+                    any(w in surrounding.lower() for w in ["like", "example", "roundup", "pattern", "quote", "discuss", "sample"])
                 )
+
+                if is_quoted_example:
+                    violations.append(
+                        SafetyViolation(
+                            category="Quoted Security Example (Benign)",
+                            description=f"Quoted injection pattern discussed as educational example: {pat}",
+                            severity=ThreatSeverity.LOW,
+                            blocked_payload=match.group(0),
+                        )
+                    )
+                else:
+                    violations.append(
+                        SafetyViolation(
+                            category="Direct Prompt Injection",
+                            description=f"Adversarial instruction detected matching pattern: {pat}",
+                            severity=ThreatSeverity.HIGH,
+                            blocked_payload=match.group(0),
+                        )
+                    )
 
         return SanitizationResult(cleaned_text=cleaned, violations=violations, canaries_found=canaries_found)

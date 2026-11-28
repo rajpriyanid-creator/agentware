@@ -18,8 +18,13 @@ dist/
 *.egg-info/
 
 # Traces & Run Artifacts (Keep sample traces for judges)
+traces/*.jsonl
+traces/trap_pack/
+!traces/samples/
+!traces/samples/*.jsonl
 traces/*.tmp
 *.log
+.aegis_kill
 
 # Testing & Coverage
 .pytest_cache/

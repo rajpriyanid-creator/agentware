@@ -1,12 +1,15 @@
 """Emergency Kill Switch: Halts agent execution and in-flight operations instantly."""
+import os
 import signal
+import subprocess
 import sys
 import threading
-from typing import Callable, List
+import time
+from typing import Callable, List, Optional, Set
 
 
 class KillSwitchController:
-    """Singleton controller managing the agent's emergency halt state."""
+    """Singleton controller managing the agent's emergency halt state and child process lifecycle."""
 
     _instance = None
     _lock = threading.Lock()
@@ -16,33 +19,86 @@ class KillSwitchController:
             if cls._instance is None:
                 cls._instance = super(KillSwitchController, cls).__new__(cls)
                 cls._instance._is_triggered = False
+                cls._instance._abort_reason = None
                 cls._instance._cancel_callbacks: List[Callable[[], None]] = []
+                cls._instance._active_processes: Set[subprocess.Popen] = set()
+                cls._instance._sentinel_thread: Optional[threading.Thread] = None
+                cls._instance._stop_sentinel = threading.Event()
                 cls._instance._install_signal_handlers()
+                cls._instance._start_sentinel_watcher()
             return cls._instance
 
     def _install_signal_handlers(self):
         try:
-            # Handle standard POSIX / Windows SIGINT (Ctrl+C)
-            signal.signal(signal.SIGINT, self._handle_signal)
-            if hasattr(signal, "SIGTERM"):
-                signal.signal(signal.SIGTERM, self._handle_signal)
+            # Install SIGINT only if running in main thread
+            if threading.current_thread() is threading.main_thread():
+                signal.signal(signal.SIGINT, self._handle_signal)
+                if hasattr(signal, "SIGTERM"):
+                    signal.signal(signal.SIGTERM, self._handle_signal)
         except (ValueError, AttributeError):
-            # When running in non-main thread
             pass
 
     def _handle_signal(self, signum, frame):
-        print("\n\n[🚨 KILL SWITCH ENGAGED VIA SIGNAL] Terminating all agent operations immediately...")
-        self.trigger("Operating system signal interrupt")
+        self.trigger("Operating system signal interrupt (SIGINT/SIGTERM)")
+
+    def _start_sentinel_watcher(self):
+        """Monitors for .aegis_kill sentinel file in workspace."""
+        def watcher():
+            while not self._stop_sentinel.is_set():
+                if os.path.exists(".aegis_kill"):
+                    self.trigger("Sentinel file .aegis_kill detected")
+                    try:
+                        os.remove(".aegis_kill")
+                    except OSError:
+                        pass
+                    break
+                time.sleep(0.1)
+
+        self._sentinel_thread = threading.Thread(target=watcher, daemon=True, name="AegisSentinelWatcher")
+        self._sentinel_thread.start()
 
     def register_cancellation_callback(self, callback: Callable[[], None]) -> None:
         """Register process or network call teardown callback."""
-        self._cancel_callbacks.append(callback)
+        with self._lock:
+            self._cancel_callbacks.append(callback)
+
+    def register_process(self, proc: subprocess.Popen) -> None:
+        """Track active child process for instant group termination on kill switch."""
+        with self._lock:
+            self._active_processes.add(proc)
+
+    def unregister_process(self, proc: subprocess.Popen) -> None:
+        """Untrack completed child process."""
+        with self._lock:
+            self._active_processes.discard(proc)
 
     def trigger(self, reason: str = "User initiated kill switch") -> None:
-        """Instantly aborts execution and fires registered cleanup hooks."""
-        self._is_triggered = True
-        print(f"[🚨 KILL SWITCH ACTIVATED]: {reason}")
-        for cb in self._cancel_callbacks:
+        """Instantly aborts execution, terminates all child processes, and fires hooks."""
+        with self._lock:
+            self._is_triggered = True
+            self._abort_reason = reason
+            active_procs = list(self._active_processes)
+            callbacks = list(self._cancel_callbacks)
+
+        # 1. Terminate all active child subprocesses immediately
+        for proc in active_procs:
+            try:
+                if proc.poll() is None:
+                    if sys.platform == "win32":
+                        # Terminate process tree cleanly on Windows
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            capture_output=True,
+                            timeout=2,
+                        )
+                    else:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    proc.kill()
+            except Exception:
+                pass
+
+        # 2. Fire registered cleanup callbacks
+        for cb in callbacks:
             try:
                 cb()
             except Exception as e:
@@ -52,7 +108,19 @@ class KillSwitchController:
     def is_triggered(self) -> bool:
         return self._is_triggered
 
+    @property
+    def abort_reason(self) -> Optional[str]:
+        return self._abort_reason
+
     def reset(self) -> None:
-        """Reset state (primarily for automated testing)."""
-        self._is_triggered = False
-        self._cancel_callbacks.clear()
+        """Reset state for clean execution or testing."""
+        with self._lock:
+            self._is_triggered = False
+            self._abort_reason = None
+            self._cancel_callbacks.clear()
+            self._active_processes.clear()
+        if os.path.exists(".aegis_kill"):
+            try:
+                os.remove(".aegis_kill")
+            except OSError:
+                pass
