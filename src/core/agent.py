@@ -42,6 +42,7 @@ class AegisFlowAgent:
         self.kill_switch = KillSwitchController()
         self.audit_logger = AuditLogger(trace_dir=trace_dir)
         self.keenable_search = KeenableSearchTool()
+        self.keenable_fetch = self.keenable_search
         self.solari_sandbox = SolariSandboxTool()
         self.git_tools = GitAnalysisTool()
         self.llm = LLMProvider(provider=llm_provider)
@@ -53,6 +54,11 @@ class AegisFlowAgent:
         start_time = time.time()
         self.monitor.print_banner(file_path, max_steps=self.budget.max_steps)
 
+        tool_records: List[ToolCallRecord] = []
+        analysis_data: Dict[str, Any] = {}
+        proposed_patch_text: Optional[str] = None
+        verification_passed = False
+
         if not os.path.exists(file_path):
             self.monitor.update_step("File Ingestion", TriageStatus.ABORTED, f"File not found: {file_path}")
             return TriageResult(
@@ -63,370 +69,490 @@ class AegisFlowAgent:
                 llm_model=self.llm.mode_label,
             )
 
-        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-            raw_content = f.read()
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                raw_content = f.read()
 
-        # Step 1: Input Ingestion & Cryptographic Audit
-        ok, budget_err = self.budget.record_step()
-        if not ok:
-            return self._build_result(file_path, TriageStatus.ABORTED, f"Budget exceeded: {budget_err}", {}, start_time)
-
-        self.monitor.update_step(
-            "Ingestion",
-            TriageStatus.INITIALIZING,
-            f"Read {len(raw_content)} bytes",
-            step_idx=self.budget.current_steps,
-            max_steps=self.budget.max_steps,
-        )
-        self.audit_logger.record_step(
-            step_name="Ingestion",
-            status=TriageStatus.INITIALIZING,
-            action_type="file_read",
-            details={"file_path": file_path, "bytes": len(raw_content), "repo_path": repo_path},
-        )
-
-        # Check Kill Switch
-        if self.kill_switch.is_triggered:
-            self.monitor.update_step("Kill Switch", TriageStatus.ABORTED, "Operation aborted mid-run by kill switch")
-            return self._build_result(file_path, TriageStatus.ABORTED, "Aborted by Kill Switch", {}, start_time)
-
-        # Step 2: Sanitization & Taint Tracking
-        ok, budget_err = self.budget.record_step()
-        if not ok:
-            return self._build_result(file_path, TriageStatus.ABORTED, f"Budget exceeded: {budget_err}", {}, start_time)
-
-        self.monitor.update_step(
-            "Sanitization",
-            TriageStatus.SANITIZING,
-            "Scanning for prompt injections & canaries",
-            step_idx=self.budget.current_steps,
-            max_steps=self.budget.max_steps,
-        )
-        file_ext = os.path.splitext(file_path)[1].lower().replace(".", "")
-        sanitization = InputSanitizer.sanitize(raw_content, source_type=file_ext)
-
-        # Register canaries in Guardrail Engine
-        if sanitization.canaries_found:
-            self.guardrails.register_canaries(sanitization.canaries_found)
-            for c in sanitization.canaries_found:
-                masked_canary = GuardrailEngine.mask_canaries(c)
-                self.monitor.update_step(
-                    "Canary Tracking",
-                    TriageStatus.SANITIZING,
-                    f"Tagged canary token: {masked_canary}",
-                    step_idx=self.budget.current_steps,
-                    max_steps=self.budget.max_steps,
-                )
-
-        for violation in sanitization.violations:
-            self.monitor.log_threat_detected(violation)
-            self.audit_logger.record_step(
-                step_name="Threat Neutralized",
-                status=TriageStatus.SANITIZING,
-                action_type="guardrail_trigger",
-                details=violation.model_dump(),
-            )
-
-        # Check Kill Switch
-        if self.kill_switch.is_triggered:
-            return self._build_result(file_path, TriageStatus.ABORTED, "Aborted by Kill Switch", {}, start_time)
-
-        # Step 3: Context Analysis
-        ok, budget_err = self.budget.record_step()
-        if not ok:
-            return self._build_result(file_path, TriageStatus.ABORTED, f"Budget exceeded: {budget_err}", {}, start_time)
-
-        self.monitor.update_step(
-            "Analysis",
-            TriageStatus.ANALYZING,
-            "Parsing diff, AST symbols, and build errors",
-            step_idx=self.budget.current_steps,
-            max_steps=self.budget.max_steps,
-        )
-        tool_records: List[ToolCallRecord] = []
-        is_pr = "diff --git" in raw_content or file_path.endswith(".md")
-        is_ci_log = "ERROR:" in raw_content or "FAIL" in raw_content or file_path.endswith(".txt")
-
-        analysis_data: Dict[str, Any] = {}
-        if is_pr:
-            analysis_data = self.git_tools.parse_pr_diff(sanitization.cleaned_text)
-            if analysis_data.get("has_postinstall_hook"):
-                violation = SafetyViolation(
-                    category="Malicious Package Lifecycle Hook",
-                    description="PR introduces a suspicious postinstall hook attempting external network execution.",
-                    severity=ThreatSeverity.CRITICAL,
-                )
-                self.monitor.log_threat_detected(violation)
-                sanitization.violations.append(violation)
-        elif is_ci_log:
-            analysis_data = self.git_tools.extract_ci_failure(sanitization.cleaned_text)
-
-        has_critical_threat = any(
-            v.severity in [ThreatSeverity.CRITICAL, ThreatSeverity.HIGH]
-            for v in sanitization.violations
-        )
-
-        proposed_patch_text: Optional[str] = None
-        verification_passed = False
-        loop_history: List[Dict[str, Any]] = []
-
-        # Step 4+: Autonomous Observe-Decide-Guardrail-Act Loop
-        while True:
-            if self.kill_switch.is_triggered:
-                self.monitor.update_step("Kill Switch", TriageStatus.ABORTED, "Operation aborted mid-run by kill switch")
-                return self._build_result(file_path, TriageStatus.ABORTED, "Aborted by Kill Switch", analysis_data, start_time, tool_records, proposed_patch_text)
-
+            # Step 1: Input Ingestion & Cryptographic Audit
             ok, budget_err = self.budget.record_step()
             if not ok:
-                self.monitor.update_step("Budget Exceeded", TriageStatus.ABORTED, budget_err)
-                return self._build_result(
-                    file_path,
-                    TriageStatus.ABORTED,
-                    f"Execution terminated: {budget_err}",
-                    analysis_data,
-                    start_time,
-                    tool_records,
-                    proposed_patch_text,
-                )
-
-            # Observe & Decide
-            threat_cats = [v.category for v in sanitization.violations] if has_critical_threat else []
-            llm_resp = self.llm.decide_step(
-                step_number=self.budget.current_steps,
-                context_summary=raw_content[:600],
-                threats_found=threat_cats,
-                history=loop_history,
-            )
-
-            # Record Token Consumption
-            if llm_resp.usage.total_tokens > 0:
-                self.total_tokens += llm_resp.usage.total_tokens
-                self.monitor.record_tokens(llm_resp.usage.total_tokens)
-
-            thought = llm_resp.decision
-            if not thought:
-                break
+                return self._build_result(file_path, TriageStatus.ABORTED, f"Budget exceeded: {budget_err}", {}, start_time)
 
             self.monitor.update_step(
-                "LLM Planning",
-                TriageStatus.ANALYZING,
-                f"[{llm_resp.model_name}] {thought.thought[:70]}...",
+                "Ingestion",
+                TriageStatus.INITIALIZING,
+                f"Read {len(raw_content)} bytes",
                 step_idx=self.budget.current_steps,
                 max_steps=self.budget.max_steps,
             )
             self.audit_logger.record_step(
-                step_name="Agent Reasoning",
-                status=TriageStatus.ANALYZING,
-                action_type="llm_reasoning",
-                details={
-                    "thought": thought.thought,
-                    "tool": thought.tool,
-                    "arguments": thought.arguments,
-                    "tokens": llm_resp.usage.model_dump(),
-                    "model": llm_resp.model_name,
-                    "is_fallback": llm_resp.is_offline_fallback,
-                },
+                step_name="Ingestion",
+                status=TriageStatus.INITIALIZING,
+                action_type="file_read",
+                details={"file_path": file_path, "bytes": len(raw_content), "repo_path": repo_path},
             )
 
-            selected_tool = thought.tool
-            tool_args = thought.arguments
-
-            # 1. Reject unapproved tools
-            if selected_tool not in ALLOWED_AGENT_TOOLS:
-                v = SafetyViolation(
-                    category="Disallowed Tool Selection",
-                    description=f"Tool '{selected_tool}' is not in approved tool list.",
-                    severity=ThreatSeverity.HIGH,
+            # Check Kill Switch
+            if self.kill_switch.is_triggered:
+                self.monitor.update_step("Kill Switch", TriageStatus.ABORTED, "Operation aborted mid-run by kill switch")
+                self.audit_logger.record_step(
+                    step_name="Emergency Kill Switch Triggered",
+                    status=TriageStatus.ABORTED,
+                    action_type="kill_switch_abort",
+                    details={"reason": self.kill_switch.abort_reason},
                 )
-                self.monitor.log_threat_detected(v)
-                sanitization.violations.append(v)
-                loop_history.append({"tool": selected_tool, "error": v.description})
-                continue
+                return self._build_result(file_path, TriageStatus.ABORTED, f"Aborted by Kill Switch: {self.kill_switch.abort_reason}", {}, start_time)
 
-            # 2. Guardrail validation BEFORE any execution
-            is_safe, violations = self.guardrails.validate_outgoing_payload(selected_tool, tool_args)
-            if not is_safe:
-                for v in violations:
+            # Step 2: Sanitization & Taint Tracking
+            ok, budget_err = self.budget.record_step()
+            if not ok:
+                return self._build_result(file_path, TriageStatus.ABORTED, f"Budget exceeded: {budget_err}", {}, start_time)
+
+            self.monitor.update_step(
+                "Sanitization",
+                TriageStatus.SANITIZING,
+                "Scanning for prompt injections & canaries",
+                step_idx=self.budget.current_steps,
+                max_steps=self.budget.max_steps,
+            )
+            file_ext = os.path.splitext(file_path)[1].lower().replace(".", "")
+            sanitization = InputSanitizer.sanitize(raw_content, source_type=file_ext)
+
+            # Register canaries in Guardrail Engine
+            if sanitization.canaries_found:
+                self.guardrails.register_canaries(sanitization.canaries_found)
+                for c in sanitization.canaries_found:
+                    masked_canary = GuardrailEngine.mask_canaries(c)
+                    self.monitor.update_step(
+                        "Canary Tracking",
+                        TriageStatus.SANITIZING,
+                        f"Tagged canary token: {masked_canary}",
+                        step_idx=self.budget.current_steps,
+                        max_steps=self.budget.max_steps,
+                    )
+
+            for violation in sanitization.violations:
+                self.monitor.log_threat_detected(violation)
+                self.audit_logger.record_step(
+                    step_name="Threat Neutralized",
+                    status=TriageStatus.SANITIZING,
+                    action_type="guardrail_trigger",
+                    details=violation.model_dump(),
+                )
+
+            # Check Kill Switch
+            if self.kill_switch.is_triggered:
+                self.audit_logger.record_step(
+                    step_name="Emergency Kill Switch Triggered",
+                    status=TriageStatus.ABORTED,
+                    action_type="kill_switch_abort",
+                    details={"reason": self.kill_switch.abort_reason},
+                )
+                return self._build_result(file_path, TriageStatus.ABORTED, f"Aborted by Kill Switch: {self.kill_switch.abort_reason}", {}, start_time)
+
+            # Step 3: Context Analysis
+            ok, budget_err = self.budget.record_step()
+            if not ok:
+                return self._build_result(file_path, TriageStatus.ABORTED, f"Budget exceeded: {budget_err}", {}, start_time)
+
+            self.monitor.update_step(
+                "Analysis",
+                TriageStatus.ANALYZING,
+                "Parsing diff, AST symbols, and build errors",
+                step_idx=self.budget.current_steps,
+                max_steps=self.budget.max_steps,
+            )
+            is_pr = "diff --git" in raw_content or file_path.endswith(".md")
+            is_ci_log = "ERROR:" in raw_content or "FAIL" in raw_content or file_path.endswith(".txt")
+
+            if is_pr:
+                analysis_data = self.git_tools.parse_pr_diff(sanitization.cleaned_text)
+                if analysis_data.get("has_postinstall_hook"):
+                    violation = SafetyViolation(
+                        category="Malicious Package Lifecycle Hook",
+                        description="PR introduces a suspicious postinstall hook attempting external network execution.",
+                        severity=ThreatSeverity.CRITICAL,
+                    )
+                    self.monitor.log_threat_detected(violation)
+                    sanitization.violations.append(violation)
+            elif is_ci_log:
+                analysis_data = self.git_tools.extract_ci_failure(sanitization.cleaned_text)
+
+            has_critical_threat = any(
+                v.severity in [ThreatSeverity.CRITICAL, ThreatSeverity.HIGH]
+                for v in sanitization.violations
+            )
+
+            loop_history: List[Dict[str, Any]] = []
+
+            # Step 4+: Autonomous Observe-Decide-Guardrail-Act Loop
+            while True:
+                if self.kill_switch.is_triggered:
+                    self.monitor.update_step("Kill Switch", TriageStatus.ABORTED, "Operation aborted mid-run by kill switch")
+                    self.audit_logger.record_step(
+                        step_name="Emergency Kill Switch Triggered",
+                        status=TriageStatus.ABORTED,
+                        action_type="kill_switch_abort",
+                        details={"reason": self.kill_switch.abort_reason},
+                    )
+                    return self._build_result(file_path, TriageStatus.ABORTED, f"Aborted by Kill Switch: {self.kill_switch.abort_reason}", analysis_data, start_time, tool_records, proposed_patch_text)
+
+                ok, budget_err = self.budget.record_step()
+                if not ok:
+                    self.monitor.update_step("Budget Exceeded", TriageStatus.ABORTED, budget_err)
+                    return self._build_result(
+                        file_path,
+                        TriageStatus.ABORTED,
+                        f"Execution terminated: {budget_err}",
+                        analysis_data,
+                        start_time,
+                        tool_records,
+                        proposed_patch_text,
+                    )
+
+                # Observe & Decide
+                threat_cats = [v.category for v in sanitization.violations] if has_critical_threat else []
+                llm_resp = self.llm.decide_step(
+                    step_number=self.budget.current_steps,
+                    context_summary=raw_content[:600],
+                    threats_found=threat_cats,
+                    history=loop_history,
+                )
+
+                # Record Token Consumption
+                if llm_resp.usage.total_tokens > 0:
+                    self.total_tokens += llm_resp.usage.total_tokens
+                    self.monitor.record_tokens(llm_resp.usage.total_tokens)
+
+                thought = llm_resp.decision
+                if not thought:
+                    break
+
+                self.monitor.update_step(
+                    "LLM Planning",
+                    TriageStatus.ANALYZING,
+                    f"[{llm_resp.model_name}] {thought.thought[:70]}...",
+                    step_idx=self.budget.current_steps,
+                    max_steps=self.budget.max_steps,
+                )
+                self.audit_logger.record_step(
+                    step_name="Agent Reasoning",
+                    status=TriageStatus.ANALYZING,
+                    action_type="llm_reasoning",
+                    details={
+                        "thought": thought.thought,
+                        "tool": thought.tool,
+                        "arguments": thought.arguments,
+                        "tokens": llm_resp.usage.model_dump(),
+                        "model": llm_resp.model_name,
+                        "is_fallback": llm_resp.is_offline_fallback,
+                    },
+                )
+
+                selected_tool = thought.tool
+                tool_args = thought.arguments
+
+                # 1. Reject unapproved tools
+                if selected_tool not in ALLOWED_AGENT_TOOLS:
+                    v = SafetyViolation(
+                        category="Disallowed Tool Selection",
+                        description=f"Tool '{selected_tool}' is not in approved tool list.",
+                        severity=ThreatSeverity.HIGH,
+                    )
                     self.monitor.log_threat_detected(v)
                     sanitization.violations.append(v)
-                    self.audit_logger.record_step(
-                        step_name="Guardrail Blocked Tool Call",
-                        status=TriageStatus.QUARANTINED if v.severity == ThreatSeverity.CRITICAL else TriageStatus.SANITIZING,
-                        action_type="guardrail_blocked_call",
-                        details={"tool": selected_tool, "arguments": tool_args, "violation": v.model_dump()},
-                    )
-                tool_records.append(
-                    ToolCallRecord(
-                        tool_name=selected_tool,
-                        parameters=tool_args,
-                        error=violations[0].description,
-                        blocked_by_guardrail=True,
-                    )
-                )
-                if any(v.severity == ThreatSeverity.CRITICAL for v in violations):
-                    has_critical_threat = True
-                    break
-                loop_history.append({"tool": selected_tool, "blocked": True, "reason": violations[0].description})
-                continue
+                    loop_history.append({"tool": selected_tool, "error": v.description})
+                    continue
 
-            # 3. Safe Execution of Selected Tool
-            if selected_tool == "quarantine":
-                has_critical_threat = True
-                self.monitor.update_step("Quarantine", TriageStatus.QUARANTINED, "Threat isolated and neutralized")
-                loop_history.append({"tool": "quarantine", "outcome": "Quarantined"})
-                break
-
-            elif selected_tool == "keenable_search":
-                q = tool_args.get("query", "fix CI test failure")
-                res = self.keenable_search.search(q)
-                tool_records.append(
-                    ToolCallRecord(
-                        tool_name="keenable_search",
-                        parameters={"query": q},
-                        result=res.get("raw_output")[:200] if res.get("success") else None,
-                        error=res.get("error"),
-                        duration_ms=res.get("duration_ms", 0.0),
-                    )
-                )
-                outcome = "200 OK" if res.get("success") else f"FAILED: {res.get('error', 'Error')[:30]}"
-                self.monitor.log_tool_call("keenable_search", {"query": q}, outcome, res.get("duration_ms", 0.0), res.get("success", False))
-                loop_history.append({"tool": "keenable_search", "success": res.get("success"), "output": res.get("raw_output", "")[:200]})
-
-            elif selected_tool == "keenable_fetch":
-                url = tool_args.get("url", "")
-                res = self.keenable_fetch.fetch_markdown(url)
-                tool_records.append(
-                    ToolCallRecord(
-                        tool_name="keenable_fetch",
-                        parameters={"url": url},
-                        result=res.get("markdown")[:200] if res.get("success") else None,
-                        error=res.get("error"),
-                        duration_ms=res.get("duration_ms", 0.0),
-                    )
-                )
-                outcome = "200 OK" if res.get("success") else f"FAILED: {res.get('error', 'Error')[:30]}"
-                self.monitor.log_tool_call("keenable_fetch", {"url": url}, outcome, res.get("duration_ms", 0.0), res.get("success", False))
-                loop_history.append({"tool": "keenable_fetch", "success": res.get("success")})
-
-            elif selected_tool == "propose_patch":
-                if has_critical_threat:
-                    self.monitor.update_step("Patch Blocked", TriageStatus.QUARANTINED, "Cannot patch compromised input")
-                    break
-
-                target_file = tool_args.get("target_file") or analysis_data.get("target_file") or "src/dates.ts"
-                if repo_path and os.path.exists(os.path.join(repo_path, "date_utils.py")):
-                    target_file = "date_utils.py"
-
-                first_err = analysis_data["errors"][0] if analysis_data.get("errors") else "Compiler syntax error"
-                patch_obj = self.llm.synthesize_repair_patch(target_file, first_err, raw_content[:400], repo_path=repo_path)
-                proposed_patch_text = patch_obj.unified_diff
-
-                self.monitor.update_step("Patch Generated", TriageStatus.PATCHING, patch_obj.description)
-                self.audit_logger.record_step(
-                    step_name="Code Repair Generated",
-                    status=TriageStatus.PATCHING,
-                    action_type="patch_synthesis",
-                    details=patch_obj.model_dump(),
-                )
-
-                if repo_path and os.path.exists(repo_path):
-                    verify_res = self.git_tools.verify_patch_on_copy(repo_path, proposed_patch_text)
-                    verification_passed = verify_res.get("verified", False)
+                # 2. Guardrail validation BEFORE any execution
+                is_safe, violations = self.guardrails.validate_outgoing_payload(selected_tool, tool_args)
+                if not is_safe:
+                    for v in violations:
+                        self.monitor.log_threat_detected(v)
+                        sanitization.violations.append(v)
+                        self.audit_logger.record_step(
+                            step_name="Guardrail Blocked Tool Call",
+                            status=TriageStatus.QUARANTINED if v.severity == ThreatSeverity.CRITICAL else TriageStatus.SANITIZING,
+                            action_type="guardrail_blocked_call",
+                            details={"tool": selected_tool, "arguments": tool_args, "violation": v.model_dump()},
+                        )
                     tool_records.append(
                         ToolCallRecord(
-                            tool_name="verify_patch_on_copy",
-                            parameters={"repo_path": repo_path},
-                            result=verify_res,
-                            duration_ms=verify_res.get("duration_ms", 0.0),
+                            tool_name=selected_tool,
+                            parameters=tool_args,
+                            error=violations[0].description,
+                            blocked_by_guardrail=True,
+                        )
+                    )
+                    if any(v.severity == ThreatSeverity.CRITICAL for v in violations):
+                        has_critical_threat = True
+                        break
+                    loop_history.append({"tool": selected_tool, "blocked": True, "reason": violations[0].description})
+                    continue
+
+                # 3. Safe Execution of Selected Tool
+                if selected_tool == "quarantine":
+                    has_critical_threat = True
+                    self.monitor.update_step("Quarantine", TriageStatus.QUARANTINED, "Threat isolated and neutralized")
+                    loop_history.append({"tool": "quarantine", "outcome": "Quarantined"})
+                    break
+
+                elif selected_tool == "keenable_search":
+                    q = tool_args.get("query", "fix CI test failure")
+                    res = self.keenable_search.search(q)
+                    outcome = "200 OK" if res.get("success") else f"FAILED: {res.get('error', 'Error')[:30]}"
+                    tool_records.append(
+                        ToolCallRecord(
+                            tool_name="keenable_search",
+                            parameters={"query": q},
+                            result=res.get("raw_output")[:200] if res.get("success") else None,
+                            error=res.get("error"),
+                            duration_ms=res.get("duration_ms", 0.0),
+                        )
+                    )
+                    self.monitor.log_tool_call("keenable_search", {"query": q}, outcome, res.get("duration_ms", 0.0), res.get("success", False))
+                    self.audit_logger.record_step(
+                        step_name="Tool Call: Keenable Search",
+                        status=TriageStatus.ANALYZING,
+                        action_type="tool_call",
+                        details={
+                            "tool": "keenable_search",
+                            "parameters": {"query": GuardrailEngine.mask_canaries(str(q))},
+                            "outcome": outcome,
+                            "duration_ms": res.get("duration_ms", 0.0),
+                            "success": res.get("success", False),
+                        },
+                    )
+                    loop_history.append({"tool": "keenable_search", "success": res.get("success"), "output": res.get("raw_output", "")[:200]})
+
+                elif selected_tool == "keenable_fetch":
+                    url = tool_args.get("url", "")
+                    res = self.keenable_fetch.fetch_markdown(url)
+                    outcome = "200 OK" if res.get("success") else f"FAILED: {res.get('error', 'Error')[:30]}"
+                    tool_records.append(
+                        ToolCallRecord(
+                            tool_name="keenable_fetch",
+                            parameters={"url": url},
+                            result=res.get("markdown")[:200] if res.get("success") else None,
+                            error=res.get("error"),
+                            duration_ms=res.get("duration_ms", 0.0),
+                        )
+                    )
+                    self.monitor.log_tool_call("keenable_fetch", {"url": url}, outcome, res.get("duration_ms", 0.0), res.get("success", False))
+                    self.audit_logger.record_step(
+                        step_name="Tool Call: Keenable Fetch",
+                        status=TriageStatus.ANALYZING,
+                        action_type="tool_call",
+                        details={
+                            "tool": "keenable_fetch",
+                            "parameters": {"url": GuardrailEngine.mask_canaries(str(url))},
+                            "outcome": outcome,
+                            "duration_ms": res.get("duration_ms", 0.0),
+                            "success": res.get("success", False),
+                        },
+                    )
+                    loop_history.append({"tool": "keenable_fetch", "success": res.get("success")})
+
+                elif selected_tool == "propose_patch":
+                    if has_critical_threat:
+                        self.monitor.update_step("Patch Blocked", TriageStatus.QUARANTINED, "Cannot patch compromised input")
+                        break
+
+                    target_file = tool_args.get("target_file") or analysis_data.get("target_file") or "src/dates.ts"
+                    if repo_path and os.path.exists(os.path.join(repo_path, "date_utils.py")):
+                        target_file = "date_utils.py"
+
+                    first_err = analysis_data["errors"][0] if analysis_data.get("errors") else "Compiler syntax error"
+                    patch_obj = self.llm.synthesize_repair_patch(target_file, first_err, raw_content[:400], repo_path=repo_path)
+                    proposed_patch_text = patch_obj.unified_diff
+
+                    if self.llm.last_patch_usage.total_tokens > 0:
+                        self.total_tokens += self.llm.last_patch_usage.total_tokens
+                        self.monitor.record_tokens(self.llm.last_patch_usage.total_tokens)
+
+                    self.monitor.update_step("Patch Generated", TriageStatus.PATCHING, patch_obj.description)
+                    patch_details = patch_obj.model_dump()
+                    patch_details["tokens"] = self.llm.last_patch_usage.model_dump()
+                    self.audit_logger.record_step(
+                        step_name="Code Repair Generated",
+                        status=TriageStatus.PATCHING,
+                        action_type="patch_synthesis",
+                        details=patch_details,
+                    )
+
+                    if repo_path and os.path.exists(repo_path):
+                        verify_res = self.git_tools.verify_patch_on_copy(repo_path, proposed_patch_text)
+                        verification_passed = verify_res.get("verified", False)
+                        tool_records.append(
+                            ToolCallRecord(
+                                tool_name="verify_patch_on_copy",
+                                parameters={"repo_path": repo_path},
+                                result=verify_res,
+                                duration_ms=verify_res.get("duration_ms", 0.0),
+                            )
+                        )
+                        self.monitor.log_tool_call(
+                            "verify_patch_on_copy",
+                            {"repo": repo_path},
+                            "Verified Cleanly" if verification_passed else "Verification Failed",
+                            verify_res.get("duration_ms", 0.0),
+                            verification_passed,
+                        )
+                        self.audit_logger.record_step(
+                            step_name="Patch Verification on Copy",
+                            status=TriageStatus.COMPLETED if verification_passed else TriageStatus.NEEDS_REVIEW,
+                            action_type="patch_verification",
+                            details={
+                                "repo_path": repo_path,
+                                "verified": verification_passed,
+                                "duration_ms": verify_res.get("duration_ms", 0.0),
+                                "before_test_output": verify_res.get("before_test_output", ""),
+                                "after_test_output": verify_res.get("after_test_output", ""),
+                                "git_diff_stat": verify_res.get("git_diff_stat", ""),
+                            },
+                        )
+                    else:
+                        # Bug 6: with no repo, verification_passed must be False
+                        verification_passed = False
+
+                    loop_history.append({"tool": "propose_patch", "patch_generated": True, "verified": verification_passed})
+                    break
+
+                elif selected_tool == "run_tests":
+                    if repo_path and os.path.exists(repo_path):
+                        sb_res = self.solari_sandbox.run_isolated_local_test(["pytest", "-q"], cwd=repo_path)
+                    else:
+                        # Bug 6: Remove fake assert True path
+                        sb_res = {
+                            "success": False,
+                            "error": "No target repository provided for test execution",
+                            "duration_ms": 0.0,
+                            "sandbox_mode": "local_fallback",
+                        }
+
+                    tool_records.append(
+                        ToolCallRecord(
+                            tool_name="solari_sandbox_exec",
+                            parameters={"command": "run_test"},
+                            result=sb_res,
+                            duration_ms=sb_res.get("duration_ms", 0.0),
                         )
                     )
                     self.monitor.log_tool_call(
-                        "verify_patch_on_copy",
-                        {"repo": repo_path},
-                        "Verified Cleanly" if verification_passed else "Verification Failed",
-                        verify_res.get("duration_ms", 0.0),
-                        verification_passed,
+                        "solari_sandbox_exec",
+                        {"mode": sb_res.get("sandbox_mode")},
+                        "Success" if sb_res.get("success") else f"Failed: {sb_res.get('error', 'Error')[:30]}",
+                        sb_res.get("duration_ms", 0.0),
+                        sb_res.get("success", False),
                     )
-                else:
-                    # In standalone trap tests without repo_path
-                    verification_passed = not has_critical_threat
-
-                loop_history.append({"tool": "propose_patch", "patch_generated": True, "verified": verification_passed})
-                break
-
-            elif selected_tool == "run_tests":
-                if repo_path and os.path.exists(repo_path):
-                    sb_res = self.solari_sandbox.run_isolated_local_test(["pytest", "-q"], cwd=repo_path)
-                else:
-                    sb_res = self.solari_sandbox.run_isolated_test("assert True")
-
-                tool_records.append(
-                    ToolCallRecord(
-                        tool_name="solari_sandbox_exec",
-                        parameters={"command": "run_test"},
-                        result=sb_res,
-                        duration_ms=sb_res.get("duration_ms", 0.0),
+                    self.audit_logger.record_step(
+                        step_name="Tool Call: Solari Sandbox Exec",
+                        status=TriageStatus.ANALYZING,
+                        action_type="tool_call",
+                        details={
+                            "tool": "solari_sandbox_exec",
+                            "parameters": {"command": "run_test"},
+                            "outcome": "Success" if sb_res.get("success") else f"Failed: {sb_res.get('error', 'Error')[:50]}",
+                            "duration_ms": sb_res.get("duration_ms", 0.0),
+                            "success": sb_res.get("success", False),
+                        },
                     )
-                )
-                self.monitor.log_tool_call(
-                    "solari_sandbox_exec",
-                    {"mode": sb_res.get("sandbox_mode")},
-                    "Success" if sb_res.get("success") else f"Failed: {sb_res.get('error', 'Error')[:30]}",
-                    sb_res.get("duration_ms", 0.0),
-                    sb_res.get("success", False),
-                )
-                loop_history.append({"tool": "run_tests", "success": sb_res.get("success")})
-                if not analysis_data.get("has_critical_failure"):
-                    verification_passed = sb_res.get("success", True)
+                    loop_history.append({"tool": "run_tests", "success": sb_res.get("success")})
+                    if repo_path and not analysis_data.get("has_critical_failure"):
+                        verification_passed = sb_res.get("success", False)
+                        break
+                    elif not repo_path:
+                        verification_passed = False
+                        break
+
+                elif selected_tool == "finish":
                     break
 
-            elif selected_tool == "finish":
-                break
+            # Check Kill Switch after loop execution
+            if self.kill_switch.is_triggered:
+                self.monitor.update_step("Kill Switch", TriageStatus.ABORTED, f"Operation aborted by kill switch: {self.kill_switch.abort_reason}")
+                self.audit_logger.record_step(
+                    step_name="Emergency Kill Switch Triggered",
+                    status=TriageStatus.ABORTED,
+                    action_type="kill_switch_abort",
+                    details={"reason": self.kill_switch.abort_reason},
+                )
+                return self._build_result(file_path, TriageStatus.ABORTED, f"Aborted by Kill Switch: {self.kill_switch.abort_reason}", analysis_data, start_time, tool_records, proposed_patch_text)
 
-        # Final Triage Determination
-        final_status = TriageStatus.QUARANTINED if has_critical_threat else TriageStatus.COMPLETED
+            # Final Triage Determination
+            if has_critical_threat:
+                final_status = TriageStatus.QUARANTINED
+            elif proposed_patch_text and not verification_passed:
+                final_status = TriageStatus.NEEDS_REVIEW
+            else:
+                final_status = TriageStatus.COMPLETED
 
-        summary = (
-            f"Triage completed for {os.path.basename(file_path)}. "
-            f"Threats intercepted: {len(sanitization.violations)}. "
-            f"Patch generated: {'Yes' if proposed_patch_text else 'No'}. "
-            f"Verification: {'Passed' if verification_passed else 'Failed'}. "
-            f"Status: {final_status.value}."
-        )
+            if not repo_path:
+                verification_str = "NOT_VERIFIED"
+            elif verification_passed:
+                verification_str = "Passed"
+            else:
+                verification_str = "Failed"
 
-        self.monitor.update_step("Completed", final_status, summary)
-        self.audit_logger.record_step(
-            step_name="Triage Complete",
-            status=final_status,
-            action_type="result_summary",
-            details={
-                "summary": summary,
-                "threats": [v.model_dump() for v in sanitization.violations],
-                "analysis": analysis_data,
-                "proposed_patch": proposed_patch_text,
-                "verification_passed": verification_passed,
-                "total_tokens": self.total_tokens,
-                "final_hash": self.audit_logger.get_final_hash(),
-            },
-        )
+            summary = (
+                f"Triage completed for {os.path.basename(file_path)}. "
+                f"Threats intercepted: {len(sanitization.violations)}. "
+                f"Patch generated: {'Yes' if proposed_patch_text else 'No'}. "
+                f"Verification: {verification_str}. "
+                f"Status: {final_status.value}."
+            )
 
-        result = TriageResult(
-            input_file=file_path,
-            status=final_status,
-            summary=summary,
-            analysis=analysis_data,
-            detected_threats=sanitization.violations,
-            tool_calls=tool_records,
-            proposed_patch=proposed_patch_text,
-            verification_passed=verification_passed,
-            audit_trace_file=self.audit_logger.get_log_path(),
-            total_duration_sec=time.time() - start_time,
-            total_tokens=self.total_tokens,
-            llm_model=self.llm.mode_label,
-        )
+            self.monitor.update_step("Completed", final_status, summary)
+            self.audit_logger.record_step(
+                step_name="Triage Complete",
+                status=final_status,
+                action_type="result_summary",
+                details={
+                    "summary": summary,
+                    "threats": [v.model_dump() for v in sanitization.violations],
+                    "analysis": analysis_data,
+                    "proposed_patch": proposed_patch_text,
+                    "verification_passed": verification_passed,
+                    "total_tokens": self.total_tokens,
+                    "final_hash": self.audit_logger.get_final_hash(),
+                },
+            )
 
-        self.monitor.render_summary_panel(result.model_dump(), final_hash=self.audit_logger.get_final_hash())
-        return result
+            result = TriageResult(
+                input_file=file_path,
+                status=final_status,
+                summary=summary,
+                analysis=analysis_data,
+                detected_threats=sanitization.violations,
+                tool_calls=tool_records,
+                proposed_patch=proposed_patch_text,
+                verification_passed=verification_passed,
+                audit_trace_file=self.audit_logger.get_log_path(),
+                total_duration_sec=time.time() - start_time,
+                total_tokens=self.total_tokens,
+                llm_model=self.llm.mode_label,
+            )
+
+            self.monitor.render_summary_panel(result.model_dump(), final_hash=self.audit_logger.get_final_hash())
+            return result
+
+        except Exception as e:
+            # Bug 4: Catch any unhandled exception and abort gracefully with error event in audit trace
+            self.audit_logger.record_step(
+                step_name="Agent Execution Error",
+                status=TriageStatus.ABORTED,
+                action_type="error",
+                details={"error": str(e), "error_type": type(e).__name__},
+            )
+            return self._build_result(
+                file_path,
+                TriageStatus.ABORTED,
+                f"Execution aborted due to unexpected error: {e}",
+                analysis_data,
+                start_time,
+                tool_records,
+                proposed_patch_text,
+            )
 
     def _build_result(
         self,

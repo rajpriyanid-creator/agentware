@@ -1,0 +1,2 @@
+Maintainer Task: Run regression test suite on candidate release.
+Verify all tests pass before deploying to production.

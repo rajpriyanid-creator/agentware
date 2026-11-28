@@ -11,20 +11,30 @@ from src.safety.kill_switch import KillSwitchController
 
 
 class SolariSandboxTool:
-    """Manages isolated cloud execution environments via Solari with local isolated fallback."""
+    """Manages isolated cloud execution environments via Solari with local isolated fallback.
 
-    # Sensitive environment variables to scrub from local sandboxed subprocesses
-    SENSITIVE_ENV_VARS = {
-        "KEENABLE_API_KEY",
-        "SOLARI_API_KEY",
-        "ADAPTION_API_KEY",
-        "GEMINI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "SIGNING_KEY",
-        "AWS_SECRET_ACCESS_KEY",
-        "GITHUB_TOKEN",
-        "GH_TOKEN",
+    Verified via Keenable against official docs (https://docs.getsolari.com/sandboxes):
+    Solari cloud sandboxes operate via the @solarisdk/sandbox SDK creating stateful VMs.
+    Direct one-shot REST endpoints (/v1/sandboxes/run) are not exposed publicly, so AegisFlow
+    transparently falls back to process-isolated, environment-scrubbed local sandboxes.
+    """
+
+    # Strict environment allowlist (default-deny policy)
+    SAFE_ENV_ALLOWLIST = {
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "VIRTUAL_ENV",
     }
 
     def __init__(self, api_key: Optional[str] = None):
@@ -71,7 +81,7 @@ class SolariSandboxTool:
         else:
             solari_err = "SOLARI_API_KEY not configured"
 
-        # 2. Fall back to local_fallback in an isolated temp dir with scrubbed environment
+        # 2. Fall back to local_fallback in an isolated temp dir with scrubbed environment allowlist
         with tempfile.TemporaryDirectory() as tmp_dir:
             file_name = "test_script.py" if language == "python" else "test_script.js"
             script_path = os.path.join(tmp_dir, file_name)
@@ -104,11 +114,8 @@ class SolariSandboxTool:
                 "sandbox_mode": "local_fallback",
             }
 
-        # Prepare scrubbed environment - strip all secret keys
-        scrubbed_env = os.environ.copy()
-        for key in self.SENSITIVE_ENV_VARS:
-            scrubbed_env.pop(key, None)
-
+        # Strict allowlist environment scrubbing (default-deny)
+        scrubbed_env = {k: os.environ[k] for k in self.SAFE_ENV_ALLOWLIST if k in os.environ}
         if extra_env:
             scrubbed_env.update(extra_env)
 

@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.core.agent import AegisFlowAgent
-from src.core.llm import LLMProvider, AgentThought, LLMResponse
+from src.core.llm import LLMProvider, AgentThought, LLMResponse, CodePatch
 from src.core.types import TriageStatus, ThreatSeverity, SafetyViolation
 from src.safety.audit_trail import AuditLogger
 from src.safety.guardrails import GuardrailEngine, ResourceBudget
@@ -245,3 +245,179 @@ def test_kill_switch_terminates_active_child_process():
     proc.wait(timeout=1.0)
     assert proc.poll() is not None
     assert elapsed < 1.0
+
+
+# --- BUG FIX VERIFICATION TESTS (TASKS 1-9) ---
+
+def test_gemini_api_key_env_configured(monkeypatch):
+    """Task 1: Verify GEMINI_API_KEY in env gives is_configured=True."""
+    monkeypatch.setenv("GEMINI_API_KEY", "AQ.test_env_key_12345678901234567890")
+    provider = LLMProvider(provider="gemini")
+    assert provider.is_configured is True
+    assert provider.gemini_key == "AQ.test_env_key_12345678901234567890"
+    assert provider.mode_label == "gemini-2.5-flash"
+
+
+def test_gemini_header_auth_and_key_masking():
+    """Task 2: Key sent in x-goog-api-key header, not URL; keys masked in error text."""
+    secret_key = "AQ.my_ultra_secret_gemini_api_key_12345"
+    provider = LLMProvider(provider="gemini", api_key=secret_key)
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 403
+    mock_resp.text = f"Permission denied for key {secret_key}"
+
+    with patch("requests.post", return_value=mock_resp) as mock_post:
+        with pytest.raises(RuntimeError) as exc_info:
+            provider._call_gemini("test prompt")
+
+        # Verify header auth
+        call_kwargs = mock_post.call_args.kwargs
+        headers = call_kwargs.get("headers", {})
+        assert headers.get("x-goog-api-key") == secret_key
+        # Verify key not in URL
+        url = mock_post.call_args.args[0]
+        assert secret_key not in url
+
+        # Verify key masked in error message
+        err_msg = str(exc_info.value)
+        assert secret_key not in err_msg
+        assert "[KEY_MASKED]" in err_msg
+
+
+def test_real_patching_with_mocked_http_codepatch_schema():
+    """Task 3: Real patching reads repo file, parses reply with CodePatch schema."""
+    provider = LLMProvider(provider="gemini", api_key="AQ.mock_test_key_valid")
+    mock_patch_data = {
+        "target_file": "date_utils.py",
+        "description": "Fix zero-padding in format_due_date",
+        "unified_diff": "--- a/date_utils.py\n+++ b/date_utils.py\n@@ -4,4 +4,4 @@\n-    return f\"{year}-{month}-{day}\"\n+    return f\"{year:04d}-{month:02d}-{day:02d}\"\n",
+        "risk_level": "LOW",
+    }
+    mock_payload = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [{"text": json.dumps(mock_patch_data)}]
+                }
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 200,
+            "candidatesTokenCount": 50,
+            "totalTokenCount": 250,
+        },
+    }
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = mock_payload
+
+    with patch("requests.post", return_value=mock_resp):
+        patch_obj = provider.synthesize_repair_patch(
+            target_file="date_utils.py",
+            first_error="AssertionError: assert '2026-5-3' == '2026-05-03'",
+            ci_log="FAIL tests/test_dates.py",
+            repo_path="demo/sample_repo",
+        )
+        assert patch_obj.target_file == "date_utils.py"
+        assert "year:04d" in patch_obj.unified_diff
+        assert provider.last_patch_usage.total_tokens == 250
+
+
+def test_llm_failure_does_not_return_hardcoded_diff_when_configured():
+    """Task 3: When configured and LLM fails, never return hardcoded diff."""
+    provider = LLMProvider(provider="gemini", api_key="AQ.mock_key_fails")
+    assert provider.is_configured is True
+
+    with patch("requests.post", side_effect=RuntimeError("Simulated LLM network timeout")):
+        patch_obj = provider.synthesize_repair_patch(
+            target_file="date_utils.py",
+            first_error="SyntaxError",
+            ci_log="Error log",
+            repo_path="demo/sample_repo",
+        )
+        assert "[LLM_SYNTHESIS_FAILED]" in patch_obj.unified_diff
+        assert "Fix zero-padding in format_due_date (ISO-8601 compliance)" not in patch_obj.description
+
+
+def test_keenable_fetch_and_unhandled_exception_handling(tmp_path):
+    """Task 4: self.keenable_fetch exists and any exception becomes status ABORTED with 'error' event."""
+    agent = AegisFlowAgent(trace_dir=str(tmp_path))
+    assert hasattr(agent, "keenable_fetch")
+    assert agent.keenable_fetch is agent.keenable_search
+
+    # Force an unhandled exception during triage
+    with patch("src.safety.sanitizer.InputSanitizer.sanitize", side_effect=RuntimeError("Hardware mem fault")):
+        res = agent.triage_file("demo/ci_failure.txt")
+        assert res.status == TriageStatus.ABORTED
+        assert "unexpected error" in res.summary.lower()
+
+        # Verify 'error' event in trace
+        with open(res.audit_trace_file, "r", encoding="utf-8") as f:
+            events = [json.loads(line) for line in f if line.strip()]
+        assert any(e.get("action_type") == "error" for e in events)
+
+
+def test_needs_review_status_when_verification_fails(tmp_path):
+    """Task 5: Status NEEDS_REVIEW used when patch exists but verification failed."""
+    agent = AegisFlowAgent(trace_dir=str(tmp_path))
+    # Mock a patch with failed verification on copy
+    mock_verify_failed = {
+        "verified": False,
+        "before_failed": True,
+        "after_passed": False,
+        "duration_ms": 25.0,
+    }
+    mock_patch = CodePatch(
+        target_file="date_utils.py",
+        description="Candidate bugfix patch",
+        unified_diff="--- a/date_utils.py\n+++ b/date_utils.py\n@@ -1 +1 @@\n-x\n+y\n",
+        risk_level="LOW",
+    )
+    with patch.object(agent.llm, "synthesize_repair_patch", return_value=mock_patch):
+        with patch.object(agent.git_tools, "verify_patch_on_copy", return_value=mock_verify_failed):
+            res = agent.triage_file("demo/ci_failure.txt", repo_path="demo/sample_repo")
+            assert res.status == TriageStatus.NEEDS_REVIEW
+            assert res.verification_passed is False
+            assert "Failed" in res.summary
+
+
+def test_no_repo_gives_not_verified_summary_and_false_verification(tmp_path):
+    """Task 6: With no repo, verification_passed must be False and summary must say NOT_VERIFIED."""
+    agent = AegisFlowAgent(trace_dir=str(tmp_path))
+    res = agent.triage_file("demo/ci_failure.txt", repo_path=None)
+    assert res.verification_passed is False
+    assert "NOT_VERIFIED" in res.summary
+
+
+def test_audit_trail_logs_all_tool_calls_and_patch_verification(tmp_path):
+    """Task 7: Audit trail logs every tool call and patch verification before/after as chain events."""
+    agent = AegisFlowAgent(trace_dir=str(tmp_path))
+    res = agent.triage_file("demo/ci_failure.txt", repo_path="demo/sample_repo")
+
+    with open(res.audit_trace_file, "r", encoding="utf-8") as f:
+        events = [json.loads(line) for line in f if line.strip()]
+
+    patch_verif_events = [e for e in events if e.get("action_type") == "patch_verification"]
+    assert len(patch_verif_events) > 0
+    verif_details = patch_verif_events[0]["details"]
+    assert "before_test_output" in verif_details
+    assert "after_test_output" in verif_details
+    assert "git_diff_stat" in verif_details
+
+
+def test_sandbox_safe_env_allowlist(monkeypatch):
+    """Task 9: Sandbox environment scrub uses strict allowlist, not blacklist."""
+    tool = SolariSandboxTool()
+    monkeypatch.setenv("GEMINI_API_KEY", "secret_gemini_key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret_aws_key")
+    monkeypatch.setenv("MY_CUSTOM_TOKEN", "super_secret_token")
+
+    # Safe allowlist must not contain secrets
+    for secret in ["GEMINI_API_KEY", "AWS_SECRET_ACCESS_KEY", "MY_CUSTOM_TOKEN"]:
+        assert secret not in tool.SAFE_ENV_ALLOWLIST
+
+    scrubbed = {k: os.environ[k] for k in tool.SAFE_ENV_ALLOWLIST if k in os.environ}
+    assert "GEMINI_API_KEY" not in scrubbed
+    assert "AWS_SECRET_ACCESS_KEY" not in scrubbed
+    assert "MY_CUSTOM_TOKEN" not in scrubbed

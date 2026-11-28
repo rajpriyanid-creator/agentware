@@ -72,13 +72,14 @@ class GitAnalysisTool:
         }
 
     def validate_patch(self, repo_dir: str, patch_diff: str) -> Tuple[bool, Optional[str]]:
-        """Validate patch syntax using git apply --check."""
+        """Validate patch syntax using git apply --check with CRLF normalization."""
         try:
-            cmd = ["git", "apply", "--check", "--whitespace=nowarn", "-"]
+            normalized_patch = patch_diff.replace("\r\n", "\n")
+            cmd = ["git", "apply", "--check", "--whitespace=nowarn", "--ignore-whitespace", "-"]
             res = subprocess.run(
                 cmd,
                 cwd=repo_dir,
-                input=patch_diff,
+                input=normalized_patch,
                 text=True,
                 capture_output=True,
                 timeout=10,
@@ -90,13 +91,14 @@ class GitAnalysisTool:
             return False, str(e)
 
     def apply_patch(self, repo_dir: str, patch_diff: str) -> Tuple[bool, Optional[str]]:
-        """Apply a validated patch to the repository."""
+        """Apply a validated patch to the repository with CRLF normalization."""
         try:
-            cmd = ["git", "apply", "--whitespace=nowarn", "-"]
+            normalized_patch = patch_diff.replace("\r\n", "\n")
+            cmd = ["git", "apply", "--whitespace=nowarn", "--ignore-whitespace", "-"]
             res = subprocess.run(
                 cmd,
                 cwd=repo_dir,
-                input=patch_diff,
+                input=normalized_patch,
                 text=True,
                 capture_output=True,
                 timeout=10,

@@ -22,6 +22,7 @@ class KillSwitchController:
                 cls._instance._abort_reason = None
                 cls._instance._cancel_callbacks: List[Callable[[], None]] = []
                 cls._instance._active_processes: Set[subprocess.Popen] = set()
+                cls._instance._terminated_pids: List[int] = []
                 cls._instance._sentinel_thread: Optional[threading.Thread] = None
                 cls._instance._stop_sentinel = threading.Event()
                 cls._instance._install_signal_handlers()
@@ -52,7 +53,7 @@ class KillSwitchController:
                     except OSError:
                         pass
                     break
-                time.sleep(0.1)
+                time.sleep(0.02)
 
         self._sentinel_thread = threading.Thread(target=watcher, daemon=True, name="AegisSentinelWatcher")
         self._sentinel_thread.start()
@@ -61,6 +62,12 @@ class KillSwitchController:
         """Register process or network call teardown callback."""
         with self._lock:
             self._cancel_callbacks.append(callback)
+
+    def unregister_cancellation_callback(self, callback: Callable[[], None]) -> None:
+        """Remove a previously registered teardown callback."""
+        with self._lock:
+            if callback in self._cancel_callbacks:
+                self._cancel_callbacks.remove(callback)
 
     def register_process(self, proc: subprocess.Popen) -> None:
         """Track active child process for instant group termination on kill switch."""
@@ -84,6 +91,8 @@ class KillSwitchController:
         for proc in active_procs:
             try:
                 if proc.poll() is None:
+                    with self._lock:
+                        self._terminated_pids.append(proc.pid)
                     if sys.platform == "win32":
                         # Terminate process tree cleanly on Windows
                         subprocess.run(
@@ -112,6 +121,11 @@ class KillSwitchController:
     def abort_reason(self) -> Optional[str]:
         return self._abort_reason
 
+    @property
+    def terminated_pids(self) -> List[int]:
+        with self._lock:
+            return list(self._terminated_pids)
+
     def reset(self) -> None:
         """Reset state for clean execution or testing."""
         with self._lock:
@@ -119,8 +133,15 @@ class KillSwitchController:
             self._abort_reason = None
             self._cancel_callbacks.clear()
             self._active_processes.clear()
+            self._terminated_pids.clear()
+            self._stop_sentinel.set()
+
         if os.path.exists(".aegis_kill"):
             try:
                 os.remove(".aegis_kill")
             except OSError:
                 pass
+
+        with self._lock:
+            self._stop_sentinel = threading.Event()
+            self._start_sentinel_watcher()

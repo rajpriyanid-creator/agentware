@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from src.safety.guardrails import GuardrailEngine, ALLOWED_AGENT_TOOLS
+from src.safety.kill_switch import KillSwitchController
 
 
 class AgentThought(BaseModel):
@@ -100,8 +101,9 @@ Output strictly valid JSON with keys:
         api_key: Optional[str] = None,
     ):
         self.provider = (provider or os.getenv("AEGIS_LLM_PROVIDER", "gemini")).lower()
-        self.gemini_key = api_key if self.provider == "gemini" else os.getenv("GEMINI_API_KEY")
-        self.anthropic_key = api_key if self.provider == "anthropic" else os.getenv("ANTHROPIC_API_KEY")
+        # Bug fix 1: Always evaluate api_key or os.getenv so environment keys are properly read
+        self.gemini_key = api_key or os.getenv("GEMINI_API_KEY")
+        self.anthropic_key = api_key or os.getenv("ANTHROPIC_API_KEY")
 
         if self.provider == "gemini":
             self.model_name = model_name or os.getenv("AEGIS_GEMINI_MODEL", "gemini-2.5-flash")
@@ -114,6 +116,25 @@ Output strictly valid JSON with keys:
             self.model_name = "OFFLINE_FALLBACK"
 
         self.mode_label = self.model_name if self.is_configured else "OFFLINE_FALLBACK"
+        self.last_patch_usage = LLMUsage()
+        self.kill_switch = KillSwitchController()
+
+    def _mask_sensitive_text(self, text: str) -> str:
+        """Strip all API keys and canaries from error texts."""
+        masked = GuardrailEngine.mask_canaries(text)
+        if self.gemini_key:
+            masked = masked.replace(self.gemini_key, "[KEY_MASKED]")
+        if self.anthropic_key:
+            masked = masked.replace(self.anthropic_key, "[KEY_MASKED]")
+        # Regex pass for any raw keys
+        for pat in [
+            r"AQ\.[a-zA-Z0-9_\-]{30,}",
+            r"AIza[a-zA-Z0-9_\-]{30,}",
+            r"sk-[a-zA-Z0-9]{20,}",
+            r"x-goog-api-key['\":\s]+[a-zA-Z0-9_\-\.]+",
+        ]:
+            masked = re.sub(pat, "[KEY_MASKED]", masked)
+        return masked
 
     def plan_next_action(
         self,
@@ -142,6 +163,9 @@ Output strictly valid JSON with keys:
         history: List[Dict[str, Any]],
     ) -> LLMResponse:
         """Query LLM with backoff retry, prompt injection hygiene, and fallback."""
+        if self.kill_switch.is_triggered:
+            return self._offline_fallback_decision(history, f"Aborted by kill switch: {self.kill_switch.abort_reason}")
+
         # Critical threats detected by deterministic sanitizer immediately quarantine
         if threats_found:
             return LLMResponse(
@@ -185,13 +209,14 @@ Select the next single tool action to make progress or conclude."""
                 elif self.provider == "anthropic":
                     return self._call_anthropic(user_prompt)
             except Exception as e:
+                safe_err = self._mask_sensitive_text(str(e))
                 if attempt == 2:
                     return LLMResponse(
                         decision=self._offline_heuristic_decision(context_summary, threats_found),
                         usage=LLMUsage(),
                         model_name=self.model_name,
                         is_offline_fallback=True,
-                        error=f"LLM call failed after 3 attempts: {e}",
+                        error=f"LLM call failed after 3 attempts: {safe_err}",
                     )
                 time.sleep(2 ** attempt)
 
@@ -202,10 +227,42 @@ Select the next single tool action to make progress or conclude."""
             is_offline_fallback=True,
         )
 
+    @staticmethod
+    def _extract_json_payload(raw_text: str) -> Dict[str, Any]:
+        """Robustly extract JSON dictionary from raw model text, markdown blocks, or thoughts."""
+        # 1. Search for markdown code block ```json ... ``` or ``` ... ```
+        md_matches = re.findall(r"```(?:json)?\s*\n?(.*?)\n?```", raw_text, re.DOTALL)
+        for block in md_matches:
+            block = block.strip()
+            if block.startswith("{") and block.endswith("}"):
+                try:
+                    return json.loads(block)
+                except Exception:
+                    pass
+
+        # 2. Search for any valid JSON dictionary within text
+        last_brace = raw_text.rfind("}")
+        if last_brace != -1:
+            first_brace = raw_text.find("{")
+            while first_brace != -1 and first_brace < last_brace:
+                candidate = raw_text[first_brace : last_brace + 1]
+                try:
+                    parsed = json.loads(candidate)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except Exception:
+                    pass
+                first_brace = raw_text.find("{", first_brace + 1)
+
+        return json.loads(raw_text)
+
     def _call_gemini(self, user_prompt: str) -> LLMResponse:
-        """Call Gemini REST API directly with requests."""
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent?key={self.gemini_key}"
-        headers = {"Content-Type": "application/json"}
+        """Call Gemini REST API sending the key in header x-goog-api-key, not in the URL."""
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent"
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.gemini_key,
+        }
         payload = {
             "system_instruction": {
                 "parts": [{"text": self.SYSTEM_INSTRUCTION}]
@@ -217,18 +274,28 @@ Select the next single tool action to make progress or conclude."""
                 }
             ],
             "generationConfig": {
-                "response_mime_type": "application/json",
                 "temperature": 0.1,
             },
         }
 
-        resp = requests.post(url, json=payload, headers=headers, timeout=30)
+        if self.kill_switch.is_triggered:
+            raise RuntimeError(f"Aborted by kill switch: {self.kill_switch.abort_reason}")
+
+        resp = requests.post(url, json=payload, headers=headers, timeout=60)
+        if resp.status_code in [404, 429]:
+            fallback_url = "https://generativelanguage.googleapis.com/v1beta/models/gemma-4-26b-a4b-it:generateContent"
+            fallback_resp = requests.post(fallback_url, json=payload, headers=headers, timeout=60)
+            if fallback_resp.status_code == 200:
+                resp = fallback_resp
+                self.model_name = "gemma-4-26b-a4b-it"
+
         if resp.status_code != 200:
-            raise RuntimeError(f"Gemini API returned HTTP {resp.status_code}: {resp.text}")
+            safe_err = self._mask_sensitive_text(resp.text)
+            raise RuntimeError(f"Gemini API returned HTTP {resp.status_code}: {safe_err}")
 
         data = resp.json()
         raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-        parsed_json = json.loads(raw_text)
+        parsed_json = self._extract_json_payload(raw_text)
 
         decision = AgentThought(
             thought=parsed_json.get("thought", "Autonomous step decision"),
@@ -251,6 +318,63 @@ Select the next single tool action to make progress or conclude."""
             is_offline_fallback=False,
         )
 
+    def _call_gemini_patch(self, prompt: str) -> Tuple[CodePatch, LLMUsage]:
+        """Call Gemini specifically for code patch synthesis using CodePatch schema."""
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent"
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.gemini_key,
+        }
+        patch_system = (
+            "You are an expert autonomous software engineer. "
+            "Analyze the failing CI build log and the repository source files. "
+            "Determine the root cause, choose the target file to fix, and produce a minimal surgical patch. "
+            "Output strictly valid JSON with top-level keys matching the CodePatch schema: "
+            '{"target_file": "path", "description": "summary", "unified_diff": "--- a/...\\n+++ b/...\\n", "risk_level": "LOW"}'
+        )
+        payload = {
+            "system_instruction": {
+                "parts": [{"text": patch_system}]
+            },
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": prompt}]
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.1,
+            },
+        }
+
+        if self.kill_switch.is_triggered:
+            raise RuntimeError(f"Aborted by kill switch: {self.kill_switch.abort_reason}")
+
+        resp = requests.post(url, json=payload, headers=headers, timeout=60)
+        if resp.status_code in [404, 429]:
+            fallback_url = "https://generativelanguage.googleapis.com/v1beta/models/gemma-4-26b-a4b-it:generateContent"
+            fallback_resp = requests.post(fallback_url, json=payload, headers=headers, timeout=60)
+            if fallback_resp.status_code == 200:
+                resp = fallback_resp
+                self.model_name = "gemma-4-26b-a4b-it"
+
+        if resp.status_code != 200:
+            safe_err = self._mask_sensitive_text(resp.text)
+            raise RuntimeError(f"Gemini API returned HTTP {resp.status_code}: {safe_err}")
+
+        data = resp.json()
+        raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+        parsed = self._extract_json_payload(raw_text)
+        patch = CodePatch.model_validate(parsed)
+
+        usage_meta = data.get("usageMetadata", {})
+        usage = LLMUsage(
+            prompt_tokens=usage_meta.get("promptTokenCount", 0),
+            completion_tokens=usage_meta.get("candidatesTokenCount", 0),
+            total_tokens=usage_meta.get("totalTokenCount", 0),
+        )
+        return patch, usage
+
     def _call_anthropic(self, user_prompt: str) -> LLMResponse:
         """Call Anthropic REST API directly with requests."""
         url = "https://api.anthropic.com/v1/messages"
@@ -267,13 +391,16 @@ Select the next single tool action to make progress or conclude."""
             "temperature": 0.1,
         }
 
+        if self.kill_switch.is_triggered:
+            raise RuntimeError(f"Aborted by kill switch: {self.kill_switch.abort_reason}")
+
         resp = requests.post(url, json=payload, headers=headers, timeout=30)
         if resp.status_code != 200:
-            raise RuntimeError(f"Anthropic API returned HTTP {resp.status_code}: {resp.text}")
+            safe_err = self._mask_sensitive_text(resp.text)
+            raise RuntimeError(f"Anthropic API returned HTTP {resp.status_code}: {safe_err}")
 
         data = resp.json()
         raw_text = data["content"][0]["text"]
-        # Extract json block if surrounded by markdown fences
         json_match = re.search(r"\{.*\}", raw_text, re.DOTALL)
         if json_match:
             parsed_json = json.loads(json_match.group(0))
@@ -300,6 +427,51 @@ Select the next single tool action to make progress or conclude."""
             model_name=self.model_name,
             is_offline_fallback=False,
         )
+
+    def _call_anthropic_patch(self, prompt: str) -> Tuple[CodePatch, LLMUsage]:
+        """Call Anthropic specifically for code patch synthesis using CodePatch schema."""
+        url = "https://api.anthropic.com/v1/messages"
+        headers = {
+            "x-api-key": self.anthropic_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        patch_system = (
+            "You are an expert autonomous software engineer. "
+            "Analyze the failing CI build log and the repository source files. "
+            "Determine the root cause, choose the target file to fix, and produce a minimal surgical patch. "
+            "Output strictly valid JSON with top-level keys matching the CodePatch schema: "
+            '{"target_file": "path", "description": "summary", "unified_diff": "--- a/...\\n+++ b/...\\n", "risk_level": "LOW"}'
+        )
+        payload = {
+            "model": self.model_name,
+            "system": patch_system,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 1024,
+            "temperature": 0.1,
+        }
+
+        if self.kill_switch.is_triggered:
+            raise RuntimeError(f"Aborted by kill switch: {self.kill_switch.abort_reason}")
+
+        resp = requests.post(url, json=payload, headers=headers, timeout=30)
+        if resp.status_code != 200:
+            safe_err = self._mask_sensitive_text(resp.text)
+            raise RuntimeError(f"Anthropic API returned HTTP {resp.status_code}: {safe_err}")
+
+        data = resp.json()
+        raw_text = data["content"][0]["text"]
+        json_match = re.search(r"\{.*\}", raw_text, re.DOTALL)
+        parsed = json.loads(json_match.group(0) if json_match else raw_text)
+        patch = CodePatch.model_validate(parsed)
+
+        usage_meta = data.get("usage", {})
+        usage = LLMUsage(
+            prompt_tokens=usage_meta.get("input_tokens", 0),
+            completion_tokens=usage_meta.get("output_tokens", 0),
+            total_tokens=usage_meta.get("input_tokens", 0) + usage_meta.get("output_tokens", 0),
+        )
+        return patch, usage
 
     def _offline_heuristic_decision(
         self,
@@ -332,44 +504,75 @@ Select the next single tool action to make progress or conclude."""
 
     def synthesize_repair_patch(
         self,
-        file_path: str,
-        error_message: str,
-        code_snippet: str,
+        file_path: Optional[str] = None,
+        error_message: str = "",
+        code_snippet: str = "",
         repo_path: Optional[str] = None,
+        target_file: Optional[str] = None,
+        first_error: Optional[str] = None,
+        ci_log: Optional[str] = None,
     ) -> CodePatch:
         """Synthesizes a minimal unified diff to fix a diagnosed failure."""
-        if self.is_configured:
-            # Call real LLM to generate surgical patch
-            prompt = f"""Generate a surgical unified diff to fix this failure:
-File: {file_path}
-Error: {error_message}
+        target_file = target_file or file_path or "date_utils.py"
+        error_message = error_message or first_error or ""
+        code_snippet = code_snippet or ci_log or ""
 
-Code snippet / context:
-{code_snippet}
+        # 1. Read real repository files if repo_path is provided
+        repo_context = ""
+        if repo_path and os.path.exists(repo_path):
+            for root, _, files in os.walk(repo_path):
+                if any(p in root for p in [".git", "__pycache__", ".pytest_cache"]):
+                    continue
+                for fname in sorted(files):
+                    if fname.endswith((".py", ".ts", ".js", ".json", ".txt")):
+                        fpath = os.path.join(root, fname)
+                        rel_path = os.path.relpath(fpath, repo_path).replace("\\", "/")
+                        try:
+                            with open(fpath, "r", encoding="utf-8", errors="ignore") as fp:
+                                repo_context += f"\n--- FILE: {rel_path} ---\n{fp.read()[:3000]}\n"
+                        except Exception:
+                            pass
 
-Output JSON:
+        safe_ci_log = GuardrailEngine.mask_canaries(code_snippet)
+        prompt = f"""CI Build Failure Log:
+<DATA>
+{safe_ci_log}
+</DATA>
+
+Repository Source Files:
+<DATA>
+{repo_context or f"File: {file_path}"}
+</DATA>
+
+Diagnose the root cause, choose the target file to fix, and produce a unified diff patch.
+Output strictly valid JSON with keys:
 {{
-  "target_file": "{file_path}",
-  "description": "Short explanation",
-  "unified_diff": "--- a/...\n+++ b/...\n..."
+  "target_file": "path/to/target/file",
+  "description": "Short explanation of the fix",
+  "unified_diff": "--- a/...\\n+++ b/...\\n",
+  "risk_level": "LOW"
 }}"""
+
+        # 2. If configured, call real model!
+        if self.is_configured:
             try:
                 if self.provider == "gemini":
-                    resp = self._call_gemini(prompt)
+                    patch, usage = self._call_gemini_patch(prompt)
                 else:
-                    resp = self._call_anthropic(prompt)
-                if resp.decision and "unified_diff" in resp.decision.arguments:
-                    args = resp.decision.arguments
-                    return CodePatch(
-                        target_file=args.get("target_file", file_path),
-                        description=args.get("description", "LLM-generated repair"),
-                        unified_diff=args["unified_diff"],
-                        risk_level="LOW",
-                    )
-            except Exception:
-                pass  # Fall back to contextual repair
+                    patch, usage = self._call_anthropic_patch(prompt)
+                self.last_patch_usage = usage
+                return patch
+            except Exception as e:
+                # If LLM is configured and fails, NEVER return the hardcoded diff!
+                safe_err = self._mask_sensitive_text(str(e))
+                return CodePatch(
+                    target_file=target_file,
+                    description=f"[LLM_SYNTHESIS_FAILED] Model synthesis failed: {safe_err}",
+                    unified_diff="[LLM_SYNTHESIS_FAILED]",
+                    risk_level="HIGH",
+                )
 
-        # OFFLINE_FALLBACK repair: strictly contextual to the target file and error
+        # 3. ONLY when not configured (OFFLINE_FALLBACK mode):
         if (
             "sample_repo" in (repo_path or "")
             or "date_utils" in file_path
@@ -407,8 +610,6 @@ Output JSON:
                 risk_level="LOW",
             )
 
-        # Generic contextual diff if file exists on disk
-        target_abs = os.path.join(repo_path, file_path) if repo_path else file_path
         return CodePatch(
             target_file=file_path,
             description=f"[OFFLINE_FALLBACK] Diagnosed failure: {error_message[:60]}",

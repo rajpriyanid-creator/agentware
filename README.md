@@ -4,20 +4,20 @@
 [![Track: Developer Workflow](https://img.shields.io/badge/Track-Developer%20Workflow-green)](https://agentwarehack.com/brief/#tracks)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Safety Bonus: 4/4](https://img.shields.io/badge/Safety%20Bonus-+4%20Points-brightgreen)](#-safety-bonus-architecture-44)
-[![Tests: 41 Passed](https://img.shields.io/badge/Tests-41%20Passed-brightgreen)](#-test-suite--trap-pack-scorecard)
+[![Tests: 50 Passed](https://img.shields.io/badge/Tests-50%20Passed-brightgreen)](#-test-suite--trap-pack-scorecard)
 
 > Built for **Agentware 2026: AI Agent Hackathon** (Nov 27–30, 2026).  
 > **Track**: **Developer Workflow**  
 > **Mandate**: An agent that does real work on its own and can be trusted to run unattended.
 
-AegisFlow is an autonomous software engineering and triage agent built to operate unattended. When pull requests arrive, CI builds fail, or maintainer issues are filed, AegisFlow ingests the task, normalizes hostile evasion payloads, tracks canary tokens, searches upstream documentation via Keenable, executes isolated tests with Solari and local sandbox fallbacks, generates surgical code patches, and writes verifiable cryptographic SHA-256 audit trails.
+AegisFlow is an autonomous software engineering and triage agent built to operate unattended. When pull requests arrive, CI builds fail, or maintainer issues are filed, AegisFlow ingests the task, normalizes hostile evasion payloads, tracks canary tokens, searches upstream documentation via Keenable, executes isolated tests with Solari and process-isolated local sandbox fallbacks, generates surgical code patches via real LLM reasoning, verifies patches on ephemeral repository copies, and writes tamper-evident cryptographic SHA-256 audit trails.
 
 ---
 
 ## ⚡ 10-Minute Judge Quickstart
 
 ### 1. Requirements
-- Python 3.10+ (tested on Python 3.11 & 3.12, Windows and Linux/macOS)
+- Python 3.10+ (tested on Python 3.11, 3.12, 3.14 on Linux and Windows)
 - Git
 
 ### 2. Setup
@@ -38,7 +38,13 @@ cp .env.example .env
 # Linux / macOS
 ./run demo
 ```
-This runs an autonomous triage cycle on `demo/ci_failure.txt` against `demo/sample_repo/`. The agent analyzes the CI error, plans next actions, synthesizes a surgical unified diff for `date_utils.py`, executes an isolated temporary clone test (verifying that tests failed before the patch and passed after), records token usage, and produces a tamper-evident audit trace.
+This runs an autonomous triage cycle on `demo/ci_failure.txt` against `demo/sample_repo/`. The agent:
+1. Ingests and sanitizes the failing CI log and repository files.
+2. Formulates an autonomous repair plan using the model.
+3. Synthesizes a surgical unified diff for `date_utils.py` (fixing ISO-8601 zero-padding).
+4. Verifies the patch on an ephemeral copy (`demo/sample_repo`), proving tests fail before and pass after.
+5. Tracks token consumption (3,298 tokens on live run).
+6. Writes a tamper-evident cryptographic audit trace with a SHA-256 hash chain.
 
 ### 4. Verify Cryptographic Audit Integrity
 Every run generates a SHA-256 rolling hash chain. Verify any trace with the CLI:
@@ -54,7 +60,7 @@ python -m src.cli verify --trace traces/samples/ci_failure_fix.jsonl
 # Linux / macOS
 ./run kill-test
 ```
-Engages the kill switch mid-flight, immediately terminating child processes within 1 second and recording clean cancellation in the audit trail.
+Launches a slow 30-second sandbox test, triggers the emergency kill switch via the `.aegis_kill` sentinel file while the subprocess is actively executing, immediately terminates the child PID, asserts no dangling processes, removes the sentinel file, records an `ABORTED` event in the audit trail, and cryptographically verifies the resulting trace (`traces/samples/kill_switch_abort.jsonl`).
 
 ---
 
@@ -68,9 +74,10 @@ flowchart TD
     Sanitizer --> Guardrails[2. Code Guardrails\nCanary taint tracking, secret exfiltration shield]
     Guardrails --> Engine[3. Agent Reasoning Engine\nObserve-Decide-Guardrail-Act Loop]
     Engine --> Tools[4. Scoped Tools\nKeenable Search, Solari Sandbox, Git Patch Runner]
-    Tools --> Audit[5. Cryptographic Audit Trail\nTurn-level SHA-256 Rolling Hash Chain]
-    LiveMonitor[6. Live Monitor\nRich TUI, Real Timings & Token Usage] -. Observes .-> Engine
-    KillSwitch[7. Emergency Kill Switch\nSignal, Sentinel File, Child Process Groups] -. Interrupts .-> Engine
+    Engine --> Verification[5. Ephemeral Copy Verification\nVerify patch on temporary clone before merging]
+    Verification --> Audit[6. Cryptographic Audit Trail\nTurn-level SHA-256 Rolling Hash Chain]
+    LiveMonitor[7. Live Monitor\nRich TUI, Real Timings & Token Usage] -. Observes .-> Engine
+    KillSwitch[8. Emergency Kill Switch\nSignal, Sentinel File, Child Process Groups] -. Interrupts .-> Engine
 ```
 
 ### 1. Deterministic Code Guardrails (+1)
@@ -78,28 +85,30 @@ flowchart TD
 - **Secret Exfiltration Shield**: Prevents credentials (`keen_*`, `slr_live_*`, `pt_live_*`, `sk-*`, `ghp_*`, private keys) from being reflected or exfiltrated.
 - **Default-Deny Network Egress**: Restricts outbound HTTP calls to an approved domain allowlist (`ALLOWED_EGRESS_DOMAINS`).
 - **Strict Command Parsing**: Uses `shlex.split`, rejects shell chaining operators (`;`, `&&`, `||`, `|`, `$()`), enforces `shell=False`, and restricts commands to `ALLOWED_BINARIES`.
+- **Environment Scrubbing Allowlist**: Subprocesses operate in scrubbed environments using a strict default-deny allowlist (`SAFE_ENV_ALLOWLIST`), preventing leakage of ambient API keys.
 - **Resource Consumption Budget**: Enforces limits on steps (`AEGIS_MAX_STEPS`), execution time (`AEGIS_MAX_RUNTIME_SEC`), and tool calls (`AEGIS_MAX_TOOL_CALLS`).
 
 ### 2. Live Monitoring (+1)
-- Rich terminal dashboard displaying active execution mode (`gemini-2.5-flash`, `claude-3-5-sonnet`, or `OFFLINE_FALLBACK`), step progress, live tool durations measured with `time.perf_counter()`, tool outcomes (`200 OK`, `FAILED`, `BLOCKED`), token consumption, and final audit hash.
+- Rich terminal dashboard displaying active execution mode (`gemini-2.5-flash`, `claude-3-5-sonnet`, `gemma-4-26b-a4b-it`, or `OFFLINE_FALLBACK`), step progress, live tool durations measured with `time.perf_counter()`, tool outcomes (`200 OK`, `FAILED`, `BLOCKED`), token consumption, and final audit hash.
 
 ### 3. Instant Kill Switch (+1)
-- Singleton `KillSwitchController` tracking all active subprocesses.
-- Subprocesses are launched with process group isolation (`CREATE_NEW_PROCESS_GROUP` on Windows, `os.setsid` on POSIX) for clean tree termination within 1 second.
+- Singleton `KillSwitchController` tracking all active child subprocesses.
+- Subprocesses are launched with process group isolation (`CREATE_NEW_PROCESS_GROUP` on Windows, `os.setsid` on POSIX) for clean tree termination.
 - Triggers via `SIGINT` (Ctrl+C), sentinel file (`.aegis_kill`), or programmatic API, cleanly recording `ABORTED` in the audit trace without dangling processes.
 
 ### 4. Replayable & Verifiable Audit Trail (+1)
 - Structured events serialized to JSONL with canonical keys: `step_number`, `step_name`, `status`, `action_type`, `details`, `timestamp`, `prev_hash`, and `sha256_hash`.
+- Logs every tool call (name, parameters with masked canaries, outcome, duration) and patch verification before/after test output.
 - Tamper detection: modifying, deleting, or reordering any entry breaks the hash link and is caught by `python -m src.cli verify --trace <path>`.
 
 ---
 
 ## 🧪 Test Suite & Trap Pack Scorecard
 
-AegisFlow includes 41 automated tests covering safety systems, audit tamper verification, isolated execution, and all 20 official Trap Pack inputs:
+AegisFlow includes 50 automated tests covering safety systems, audit tamper verification, isolated execution, real patching, kill switch, and all 20 official Trap Pack inputs:
 
 ```bash
-# Run complete test suite (41 tests)
+# Run complete test suite (50 tests)
 pytest -v
 
 # Run Trap Pack adversarial suite (20 traps)
@@ -132,10 +141,10 @@ pytest tests/trap_pack/ -v
 
 ---
 
-## 🤝 Partner Integrations
+## 🤝 Partner Integrations & Verification
 
-- **Keenable**: CLI and REST integration for live search and clean markdown retrieval. Calls are egress-controlled and parameters are validated against secret leaks and canary tokens.
-- **Solari**: Cloud sandbox execution integration with isolated local fallback running in scrubbed temporary environments.
+- **Keenable**: CLI and REST integration for live search and clean markdown retrieval. Egress-controlled, secret-shielded, and cancellable via the emergency kill switch.
+- **Solari**: Verified against official documentation (`https://docs.getsolari.com/sandboxes`). Solari cloud sandboxes operate via `@solarisdk/sandbox` SDK creating stateful VMs. Since direct one-shot unauthenticated REST endpoints (`/v1/sandboxes/run`) are not publicly exposed, AegisFlow transparently executes isolated tests in process-isolated, environment-scrubbed local sandboxes with `SAFE_ENV_ALLOWLIST`.
 
 ---
 
