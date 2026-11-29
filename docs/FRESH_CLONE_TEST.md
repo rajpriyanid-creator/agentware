@@ -51,9 +51,14 @@ python -m src.cli verify --trace traces/samples/ci_failure_fix.jsonl --expect-fi
 
 ---
 
-## Observed Verification Results
-*(Populated during Task 8 fresh-clone verification)*
-- **Offline Test Suite (`run test`)**: `PENDING`
-- **Offline Demo (`run demo` without keys)**: `PENDING`
-- **Live Demo (`run demo` with `GEMINI_API_KEY`)**: `PENDING`
-- **Cross-Platform Linux (`WSL Ubuntu 24.04`) & Windows 11**: `PENDING`
+## Observed Verification Results (Executed Nov 29, 2026)
+
+- **Windows 11 Fresh Copy (`D:\Temp\aegisflow_fresh_test`, Python 3.12.10, fresh `.venv`)**:
+  - `.\run.ps1 test` (venv create + pinned pip install + 127 tests): **127 passed in 23.31s** (total command wall time: `113.70s`)
+  - `.\run.ps1 demo` (NO keys, `OFFLINE_FALLBACK`): `Final Status: COMPLETED`, `Verification Passed: True`, `Total Tokens: 0`, total wall time `6.07s`
+  - `.\run.ps1 demo` (WITH `GEMINI_API_KEY`): `Execution Mode: gemini-flash-lite-latest`, `Total Tokens: 1611`, `Verification Passed: True`, `Final Status: COMPLETED`, total wall time `13.85s`
+  - `.\run.ps1 kill-test`: All 5 assertions passed in `0.41s` (child PID terminated cleanly)
+  - `.\run.ps1 verify traces/samples/ci_failure_fix.jsonl`: `[SUCCESS] Hash chain internally consistent`
+- **Ubuntu 24.04 WSL Fresh Copy (`/mnt/d/Temp/aegisflow_fresh_test_wsl`, Python 3.14.4, fresh `.venv`)**:
+  - `./run test && ./run demo && ./run kill-test` (fresh `.venv` + pinned pip install + 127 tests + offline demo + kill-test): **127 passed in 18.06s**, offline demo `1.88s` (`COMPLETED`), kill-test `0.12s` (all 5 assertions passed); total wall time `173.78s`
+- **Temp cleanup**: Verified `D:\Temp\aegisflow_fresh_test` and `D:\Temp\aegisflow_fresh_test_wsl` deleted cleanly after testing.
