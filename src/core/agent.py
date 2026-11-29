@@ -175,7 +175,14 @@ class AegisFlowAgent:
                 max_steps=self.budget.max_steps,
             )
             is_pr = "diff --git" in raw_content or file_path.endswith(".md")
-            is_ci_log = "ERROR:" in raw_content or "FAIL" in raw_content or file_path.endswith(".txt")
+            is_ci_log = (
+                "ERROR:" in raw_content
+                or "FAIL" in raw_content
+                or "AssertionError" in raw_content
+                or "Traceback" in raw_content
+                or "##[error]" in raw_content
+                or file_path.endswith((".txt", ".log"))
+            )
 
             if is_pr:
                 analysis_data = self.git_tools.parse_pr_diff(sanitization.cleaned_text)
@@ -405,7 +412,7 @@ class AegisFlowAgent:
                         self.monitor.update_step("Patch Blocked", TriageStatus.QUARANTINED, "Cannot patch compromised input")
                         break
 
-                    target_file = tool_args.get("target_file") or analysis_data.get("target_file") or "src/dates.ts"
+                    target_file = tool_args.get("target_file") or analysis_data.get("target_file") or "unknown"
                     if repo_path and os.path.exists(os.path.join(repo_path, "date_utils.py")):
                         target_file = "date_utils.py"
 

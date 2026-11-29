@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
 
@@ -11,6 +12,7 @@ from src.core.agent import AegisFlowAgent
 from src.core.types import TriageStatus
 from src.safety.kill_switch import KillSwitchController
 from src.safety.audit_trail import AuditLogger
+from src.tools.github_tools import GitHubCITool, parse_github_run_url, save_github_draft, validate_github_target
 
 
 def is_process_running(pid: int) -> bool:
@@ -37,14 +39,75 @@ def is_process_running(pid: int) -> bool:
         return False
 
 
+def run_github_triage(
+    agent: AegisFlowAgent,
+    *,
+    github_repo: str = None,
+    run_id: str = None,
+    github_url: str = None,
+    repo_override: str = None,
+    no_clone: bool = False,
+    out_dir: str = "out",
+):
+    """Download failed GitHub Actions CI log via REST API, sanitize as untrusted data, and triage read-only."""
+    if github_url:
+        owner_repo, resolved_run_id = parse_github_run_url(github_url)
+    elif github_repo and run_id:
+        owner_repo, resolved_run_id = validate_github_target(github_repo, run_id)
+    else:
+        raise ValueError("Must specify --github-url OR both --github-repo and --run-id.")
+
+    gh = GitHubCITool()
+    log_res = gh.fetch_failed_run_log(owner_repo, resolved_run_id)
+    if not log_res.get("success"):
+        err = log_res.get("error", "Unknown GitHub API error")
+        print(f"[ERROR] {err}")
+        agent.audit_logger.record_step(
+            step_name="GitHub Log Fetch Failed",
+            status=TriageStatus.ABORTED,
+            action_type="error",
+            details={"github_repo": owner_repo, "run_id": resolved_run_id, "error": err},
+        )
+        return None, None, None
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        log_file = os.path.join(tmp_dir, f"gh_{owner_repo.replace('/', '_')}_{resolved_run_id}.log")
+        with open(log_file, "w", encoding="utf-8") as f:
+            f.write(log_res["log_text"])
+
+        repo_to_use = repo_override
+        if not repo_to_use and not no_clone:
+            clone_dir = os.path.join(tmp_dir, "repo_clone")
+            cloned, clone_err = gh.clone_repo_shallow(owner_repo, clone_dir)
+            if cloned:
+                repo_to_use = clone_dir
+            else:
+                agent.audit_logger.record_step(
+                    step_name="GitHub Shallow Clone Skipped",
+                    status=TriageStatus.ANALYZING,
+                    action_type="github_clone_fallback",
+                    details={"github_repo": owner_repo, "reason": clone_err, "verification": "NOT_VERIFIED"},
+                )
+
+        res = agent.triage_file(log_file, repo_path=repo_to_use)
+        final_hash = agent.audit_logger.get_final_hash()
+        draft_path = save_github_draft(out_dir, owner_repo, resolved_run_id, res.model_dump(), final_hash)
+        return res, final_hash, draft_path
+
+
 def main():
     parser = argparse.ArgumentParser(description="AegisFlow: Autonomous Unattended Engineering Agent")
     subparsers = parser.add_subparsers(dest="command", help="Available subcommands")
 
     # Command: triage
-    triage_parser = subparsers.add_parser("triage", help="Triage a pull request, CI log, or issue unattended")
-    triage_parser.add_argument("--input", "-i", required=True, help="Path to input file")
+    triage_parser = subparsers.add_parser("triage", help="Triage a pull request, CI log, GitHub Actions run, or issue unattended")
+    triage_parser.add_argument("--input", "-i", default=None, help="Path to local input file")
     triage_parser.add_argument("--repo", "-r", default=None, help="Path to target git repository to inspect and patch")
+    triage_parser.add_argument("--github-repo", default=None, help="GitHub repository slug OWNER/REPO")
+    triage_parser.add_argument("--run-id", default=None, help="GitHub Actions workflow run ID")
+    triage_parser.add_argument("--github-url", default=None, help="Full GitHub Actions run URL")
+    triage_parser.add_argument("--no-clone", action="store_true", help="Skip shallow cloning the GitHub repo (sets verification to NOT_VERIFIED)")
+    triage_parser.add_argument("--out-dir", default="out", help="Directory to save read-only draft patch/summary for GitHub triage")
     triage_parser.add_argument("--provider", "-p", default=None, help="LLM provider: gemini | anthropic | offline")
     triage_parser.add_argument("--trace-dir", default="traces", help="Directory to save audit JSONL traces")
 
@@ -61,15 +124,42 @@ def main():
 
     if args.command == "triage":
         agent = AegisFlowAgent(trace_dir=args.trace_dir, llm_provider=args.provider)
-        res = agent.triage_file(args.input, repo_path=args.repo)
-        print(f"\nFinal Status: {res.status.value}")
-        print(f"Summary: {res.summary}")
-        if res.proposed_patch:
-            print("\n--- Proposed Patch ---")
-            print(res.proposed_patch)
-        if res.audit_trace_file:
-            print(f"\nAudit Trace Saved: {res.audit_trace_file}")
-            print(f"Final SHA-256 Chain Hash: {agent.audit_logger.get_final_hash()}")
+
+        if args.github_url or args.github_repo or args.run_id:
+            res, final_hash, draft_path = run_github_triage(
+                agent,
+                github_repo=args.github_repo,
+                run_id=args.run_id,
+                github_url=args.github_url,
+                repo_override=args.repo,
+                no_clone=args.no_clone,
+                out_dir=args.out_dir,
+            )
+            if res is None:
+                sys.exit(1)
+            print(f"\nFinal Status: {res.status.value}")
+            print(f"Summary: {res.summary}")
+            print(f"Verification Passed: {res.verification_passed}")
+            if res.proposed_patch:
+                print("\n--- Proposed Unified Diff ---")
+                print(res.proposed_patch)
+            if draft_path:
+                print(f"\nDraft Saved (Read-Only): {draft_path}")
+            if res.audit_trace_file:
+                print(f"Audit Trace Saved: {res.audit_trace_file}")
+                print(f"Final SHA-256 Chain Hash: {final_hash}")
+        else:
+            if not args.input:
+                triage_parser.error("Either --input or (--github-url / --github-repo + --run-id) is required.")
+            res = agent.triage_file(args.input, repo_path=args.repo)
+            print(f"\nFinal Status: {res.status.value}")
+            print(f"Summary: {res.summary}")
+            if res.proposed_patch:
+                print("\n--- Proposed Patch ---")
+                print(res.proposed_patch)
+            if res.audit_trace_file:
+                print(f"\nAudit Trace Saved: {res.audit_trace_file}")
+                print(f"Final SHA-256 Chain Hash: {agent.audit_logger.get_final_hash()}")
 
     elif args.command == "verify":
         trace_path = args.trace

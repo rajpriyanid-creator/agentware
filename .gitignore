@@ -15,6 +15,7 @@ venv/
 .venv/
 build/
 dist/
+out/
 *.egg-info/
 
 # Traces & Run Artifacts (Keep sample traces for judges)

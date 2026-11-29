@@ -469,6 +469,18 @@ def validate_command_argv(
                     blocked_payload=cmd_preview,
                 )
             ]
+        if subcmd == "clone":
+            for tok in argv[2:]:
+                if "://" in tok or tok.startswith("git@") or tok.startswith("file:"):
+                    if not re.match(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?$", tok):
+                        return False, [
+                            SafetyViolation(
+                                category="Unapproved Network Egress",
+                                description=f"git clone only permits https://github.com/OWNER/REPO URLs. Rejected: {tok[:60]}",
+                                severity=ThreatSeverity.CRITICAL,
+                                blocked_payload=cmd_preview,
+                            )
+                        ]
 
     if binary == "keenable":
         if len(argv) < 2 or argv[1].lower() not in ALLOWED_KEENABLE_SUBCOMMANDS:

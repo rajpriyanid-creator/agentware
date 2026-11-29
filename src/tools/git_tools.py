@@ -55,11 +55,13 @@ class GitAnalysisTool:
 
         for line in lines:
             # Detect target source/test files
-            m = re.search(r"(?:FAIL|ERROR|at)\s+([a-zA-Z0-9_\-\./]+\.(?:ts|js|py))", line)
+            m = re.search(r"(?:FAIL(?:ED)?|ERROR|at)\s+([a-zA-Z0-9_\-\./]+\.(?:ts|js|py))", line)
+            if not m:
+                m = re.search(r'File\s+"([^"]+\.py)"', line)
             if m and not target_file:
                 target_file = m.group(1)
 
-            if any(k in line for k in ["FAIL", "ERROR:", "Exception", "Traceback", "failed:", "SyntaxError"]):
+            if any(k in line for k in ["FAIL", "ERROR:", "Exception", "Traceback", "failed:", "SyntaxError", "AssertionError", "##[error]"]):
                 error_lines.append(line.strip())
                 in_trace = True
             elif in_trace and line.startswith("  "):
