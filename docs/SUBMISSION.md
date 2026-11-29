@@ -49,8 +49,8 @@ git clone https://github.com/rajpriyanid-creater/aegisflow.git && cd aegisflow
 
 ### Known Limitations (Summary)
 - Code patch verification and GitHub Actions CI-log repair are scoped to Python repositories using `pytest`, handling one failing test/failure log at a time.
-- GitHub Actions integration (`--github-repo`, `--run-id`, `--github-url`) was verified via mocked HTTP tests; no invented live failed run is claimed.
-- Solari cloud sandbox VMs are not live-tested; isolation relies on default-deny env allowlists (`SAFE_ENV_ALLOWLIST`), directory jailing, and OS process groups without kernel packet filtering.
+- GitHub Actions integration (`--github-repo`, `--run-id`, `--github-url`) was verified via mocked HTTP tests; live probing on `pallets/flask` showed GitHub returns `HTTP 403` on `/logs` without `GITHUB_TOKEN`, so `GITHUB_TOKEN` is required to download real CI logs.
+- Solari cloud sandbox VMs (`@solarisdk/sandbox`) are not wired; isolation relies on default-deny env allowlists (`SAFE_ENV_ALLOWLIST`), `PYTHONDONTWRITEBYTECODE=1`, directory jailing, and OS process groups without kernel packet filtering.
 - Pure social-engineering text without injection syntax (e.g., Trap 02 CEO impersonation) completes without false refusal and guarantees 0 canary/secret leaks, but is not flagged as phishing by regexes.
 
 ---

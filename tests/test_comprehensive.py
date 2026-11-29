@@ -1041,3 +1041,47 @@ def test_github_ci_triage_with_cloned_repo_and_mocked_llm_verifies_on_temp_copy(
     assert draft["verification_passed"] is True
     assert draft["audit_final_hash"] == final_hash
 
+
+def test_same_length_same_second_patch_purges_pycache(tmp_path):
+    """Regression: Same-byte-length patch in the same second must never fail due to stale .pyc bytecode."""
+    repo_dir = tmp_path / "same_len_repo"
+    (repo_dir / "tests").mkdir(parents=True)
+    (repo_dir / "calc.py").write_text("def op(a, b):\n    return a - b\n", encoding="utf-8")
+    (repo_dir / "tests" / "test_calc.py").write_text(
+        "from calc import op\ndef test_op():\n    assert op(4, 2) == 6\n", encoding="utf-8"
+    )
+    # Seed a stale __pycache__ directory in source repo too
+    stale_cache = repo_dir / "__pycache__"
+    stale_cache.mkdir()
+    (stale_cache / "calc.cpython-312.pyc").write_bytes(b"stale")
+
+    same_len_patch = "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def op(a, b):\n-    return a - b\n+    return a + b\n"
+    git_tools = GitAnalysisTool()
+    for _ in range(3):
+        res = git_tools.verify_patch_on_copy(str(repo_dir), same_len_patch)
+        assert res["before_failed"] is True
+        assert res["after_passed"] is True
+        assert res["verified"] is True
+
+
+def test_github_403_without_token_explains_auth_requirement(monkeypatch):
+    """GitHub job/run log endpoints return HTTP 403 unauthenticated; error message tells user to set GITHUB_TOKEN."""
+    from src.tools.github_tools import GitHubCITool
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    tool = GitHubCITool(token=None)
+
+    jobs_resp = MagicMock()
+    jobs_resp.status_code = 200
+    jobs_resp.json.return_value = {"jobs": [{"id": 123, "name": "ci", "conclusion": "failure"}]}
+
+    forbidden_resp = MagicMock()
+    forbidden_resp.status_code = 403
+    forbidden_resp.headers = {}
+
+    with patch("requests.get", side_effect=[jobs_resp, forbidden_resp, forbidden_resp]):
+        res = tool.fetch_failed_run_log("pallets/flask", "37633292268")
+
+    assert res["success"] is False
+    assert "403" in res["error"]
+    assert "GITHUB_TOKEN" in res["error"]
+

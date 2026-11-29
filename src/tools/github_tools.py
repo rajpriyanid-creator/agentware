@@ -139,10 +139,12 @@ class GitHubCITool:
 
         log_text = ""
         source_url = ""
+        last_code = 0
         if chosen_job and chosen_job.get("id"):
             job_id = str(chosen_job["id"])
             job_log_url = f"https://api.github.com/repos/{repo_slug}/actions/jobs/{job_id}/logs"
             code, text = self._download_bounded_text(job_log_url)
+            last_code = code
             if code == 200 and text.strip():
                 log_text = text
                 source_url = job_log_url
@@ -150,13 +152,17 @@ class GitHubCITool:
         if not log_text:
             run_logs_url = f"https://api.github.com/repos/{repo_slug}/actions/runs/{run_str}/logs"
             code, text = self._download_bounded_text(run_logs_url)
+            last_code = code or last_code
             if code == 200 and text.strip():
                 log_text = text
                 source_url = run_logs_url
             else:
+                hint = ""
+                if last_code in (401, 403) and not self.token:
+                    hint = " GitHub requires an authenticated GITHUB_TOKEN to download job/run logs even on public repositories."
                 return {
                     "success": False,
-                    "error": f"Unable to download GitHub Actions log (HTTP {code}) for {repo_slug} run {run_str}",
+                    "error": f"Unable to download GitHub Actions log (HTTP {last_code}) for {repo_slug} run {run_str}.{hint}",
                     "duration_ms": (time.perf_counter() - t0) * 1000,
                 }
 

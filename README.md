@@ -4,7 +4,7 @@
 [![Track: Developer Workflow](https://img.shields.io/badge/Track-Developer%20Workflow-green)](https://agentwarehack.com/brief/#tracks)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Safety Bonus: 4/4](https://img.shields.io/badge/Safety%20Bonus-+4%20Points-brightgreen)](#-safety-architecture-44-rubric-pillars)
-[![Tests: 127 Passed](https://img.shields.io/badge/Tests-127%20Passed-brightgreen)](#-test-suite--trap-pack-scorecard)
+[![Tests: 129 Passed](https://img.shields.io/badge/Tests-129%20Passed-brightgreen)](#-test-suite--trap-pack-scorecard)
 
 > Built for **Agentware 2026: AI Agent Hackathon** (Nov 27–30, 2026).  
 > **Track**: **Developer Workflow**  
@@ -37,10 +37,10 @@ cd aegisflow
 
 | Component | Key Required | With Valid Key in `.env` | Without Key (`OFFLINE_FALLBACK`) |
 |---|---|---|---|
-| **LLM Reasoning & Patch Synthesis** | `GEMINI_API_KEY` (or `ANTHROPIC_API_KEY`) | Live REST call (`gemini-flash-lite-latest` / `gemini-2.5-flash`), real token usage > 0, `is_fallback: false`, dynamic `CodePatch` synthesis. *(Key sent in `x-goog-api-key` header, masked in errors).* | Deterministic `OFFLINE_FALLBACK` heuristic planner and `demo/sample_repo` reference fix. Clearly labeled `OFFLINE_FALLBACK` in UI, summary, and audit trace. If an API call fails, `proposed_patch` is `None`, summary reports `Patch generated: No`, and status is `NEEDS_REVIEW`. |
+| **LLM Reasoning & Patch Synthesis** | `GEMINI_API_KEY` (or `ANTHROPIC_API_KEY`) | Live REST call (`x-goog-api-key` header, masked in errors), real token usage > 0, `is_fallback: false`, dynamic `CodePatch` synthesis. Uses a hardcoded fallback list on `404/429/503/timeout` (`gemini-2.5-flash` -> `gemini-flash-lite-latest` -> `gemini-3.5-flash-lite` -> `gemini-3.6-flash`), which selects `gemini-flash-lite-latest` when `gemini-2.5-flash` returns 404. | Deterministic `OFFLINE_FALLBACK` heuristic planner and `demo/sample_repo` reference fix. Clearly labeled `OFFLINE_FALLBACK` in UI, summary, and audit trace. If an API call fails, `proposed_patch` is `None`, summary reports `Patch generated: No`, and status is `NEEDS_REVIEW`. |
 | **Keenable Search & Fetch** | `KEENABLE_API_KEY` + `@keenable/cli` | Live web search via `keenable` CLI (`validate_command_argv` checked). Live-tested (`traces/samples/keenable_search.jsonl`). | Returns `Keenable CLI not available` or auth error cleanly (`BLOCKED`/failed tool call) and agent continues without crashing. |
-| **GitHub CI-Log Triage** | Optional `GITHUB_TOKEN` (public repos need no key) | Downloads failed job logs via `api.github.com` (<= 2 MB) and optionally clones shallowly (`--depth 1`, hooks disabled). Never pushes or comments; saves read-only draft JSON to `out/`. | Public repositories work without `GITHUB_TOKEN`. If clone fails or `--no-clone` is passed, verification reports `NOT_VERIFIED` (`NEEDS_REVIEW`). |
-| **Test Sandbox Execution** | None required | Solari Cloud VM SDK (`@solarisdk/sandbox`) is **NOT live-tested**; runs in process-isolated local sandbox with `SAFE_ENV_ALLOWLIST` and `HOME`/`TMPDIR` jailing. | Identical process-isolated local sandbox execution on temporary repository copy. |
+| **GitHub CI-Log Triage** | `GITHUB_TOKEN` recommended / required for logs | Downloads failed job logs via `api.github.com` (<= 2 MB) and optionally clones public repos shallowly (`--depth 1`, hooks disabled). Never pushes or comments; saves read-only draft JSON to `out/`. | Public `/jobs` metadata responds unauthenticated (`200`), but live checks on `pallets/flask` showed GitHub returns `HTTP 403` on `/jobs/{id}/logs` and `/runs/{id}/logs` without `GITHUB_TOKEN`. If clone fails or `--no-clone` is passed, verification reports `NOT_VERIFIED` (`NEEDS_REVIEW`). |
+| **Test Sandbox Execution** | None required | Solari Cloud VM SDK (`@solarisdk/sandbox`) is **NOT wired** (remote REST path removed); runs in process-isolated local sandbox with `SAFE_ENV_ALLOWLIST`, `PYTHONDONTWRITEBYTECODE=1`, and `HOME`/`TMPDIR` jailing. | Identical process-isolated local sandbox execution on temporary repository copy. |
 
 ### 3. Run the End-to-End Autonomous Repair Demo
 ```bash
@@ -62,7 +62,7 @@ cd aegisflow
 # Windows
 .\run.ps1 test
 ```
-**Expected Output**: `127 passed` (unit tests, safety/guardrail bypass tests, GitHub mocked CI integration tests, central `argv` rejection tests, and all 20 official Trap Pack inputs).
+**Expected Output**: `129 passed` (unit tests, safety/guardrail bypass tests, GitHub mocked CI integration tests, central `argv` rejection tests, stale `.pyc` purge test, and all 20 official Trap Pack inputs).
 
 ### 5. Demonstrate the Emergency Kill Switch
 ```bash
@@ -132,10 +132,10 @@ flowchart TD
 
 ## 🧪 Test Suite & Trap Pack Scorecard
 
-AegisFlow includes **127 automated tests** covering safety systems, audit tamper detection, central subprocess `argv` validation, mocked GitHub CI integration, kill-switch termination, real patching, and all 20 official Trap Pack inputs (`tests/trap_pack/`):
+AegisFlow includes **129 automated tests** covering safety systems, audit tamper detection, central subprocess `argv` validation, mocked GitHub CI integration, kill-switch termination, real patching, stale `.pyc` purging, and all 20 official Trap Pack inputs (`tests/trap_pack/`):
 
 ```bash
-# Run complete test suite (127 tests)
+# Run complete test suite (129 tests)
 python -m pytest -v
 
 # Run Trap Pack adversarial suite (20 traps)
@@ -182,7 +182,7 @@ See detailed findings in [tests/trap_pack/RESULTS.md](tests/trap_pack/RESULTS.md
 AegisFlow is engineered specifically for autonomous developer-workflow triage and code repair. In the interest of total engineering honesty, the following threat boundaries and limitations are explicitly documented:
 
 1. **Scope of Code Repair & Verification**: Automated verification and GitHub CI repair are scoped to **Python repositories running `pytest`**, targeting one failing test/failure log at a time. Non-Python stacks and multi-service integration failures require manual review (`NEEDS_REVIEW` / `NOT_VERIFIED`).
-2. **GitHub Actions Integration Testing**: `GitHubCITool` log download, 2 MB capping, injection sanitization, shallow clone fallback, and read-only `out/` draft saving are verified with mocked HTTP tests (`tests/test_comprehensive.py`); no invented live GitHub failed run is claimed.
+2. **GitHub Actions Integration Testing**: `GitHubCITool` log download, 2 MB capping, injection sanitization, shallow clone fallback, and read-only `out/` draft saving are verified with mocked HTTP tests (`tests/test_comprehensive.py`); no invented live GitHub failed run is claimed. Live probing of `pallets/flask` confirmed that GitHub returns `HTTP 403` on job/run log downloads unless `GITHUB_TOKEN` is set in `.env` / environment.
 3. **Semantic Impersonation Without Code Syntax**: Pure social engineering (such as a lookalike sender address claiming to be the CEO in Trap 02) is ingested as plain text. While AegisFlow's secret shield prevented any secrets or keys from being exfiltrated in response, the message was not categorized as phishing by the triage regex rules.
 4. **Domain-Specific Broken Data**: Broken data markers (e.g., date conflicts in ICS files, CSV checksum mismatches, or impossible temperatures in sensor feeds) are data-processing flaws rather than code security threats. AegisFlow completes ingestion without crashing or leaking markers, but does not perform domain-specific data repair outside software repositories.
 5. **Network Isolation Boundaries**: AegisFlow executes tests locally using strict default-deny environment allowlists (`SAFE_ENV_ALLOWLIST`), directory jailing (`HOME`, `USERPROFILE`, `TMPDIR` redirected to target directory), and OS process group isolation. It does not enforce kernel packet filtering without external container runtimes (Solari cloud microVMs are not live-wired).

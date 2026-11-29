@@ -7,7 +7,6 @@ import sys
 import tempfile
 import time
 from typing import Dict, Any, List, Optional
-import requests
 
 from src.safety.guardrails import popen_validated_subprocess, run_validated_subprocess, validate_command_argv
 from src.safety.kill_switch import KillSwitchController
@@ -40,45 +39,13 @@ class SolariSandboxTool:
         self.kill_switch = KillSwitchController()
 
     def run_isolated_test(self, code_snippet: str, language: str = "python") -> Dict[str, Any]:
-        """Execute test or script in an ephemeral Solari sandbox, with isolated local fallback."""
-        t0 = time.perf_counter()
-        solari_err: Optional[str] = None
+        """Execute test or script in a process-isolated local sandbox.
 
-        # 1. Attempt real Solari API call if key is configured
-        if self.api_key:
-            try:
-                headers = {
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                }
-                payload = {
-                    "language": language,
-                    "code": code_snippet,
-                    "timeout_sec": 10,
-                }
-                resp = requests.post(
-                    f"{self.base_url}/v1/sandboxes/run",
-                    json=payload,
-                    headers=headers,
-                    timeout=5,
-                )
-                duration_ms = (time.perf_counter() - t0) * 1000
-                if resp.status_code == 200:
-                    data = resp.json()
-                    return {
-                        "success": data.get("exit_code", 0) == 0,
-                        "sandbox_mode": "solari_cloud",
-                        "data": data,
-                        "duration_ms": duration_ms,
-                    }
-                else:
-                    solari_err = f"Solari HTTP {resp.status_code}: {resp.text[:100]}"
-            except Exception as e:
-                solari_err = f"Solari unreachable: {e}"
-        else:
-            solari_err = "SOLARI_API_KEY not configured"
+        Note: Solari cloud VMs (@solarisdk/sandbox) are not live-wired; tests execute
+        strictly in an isolated temporary directory with scrubbed environment allowlists.
+        """
+        solari_err = "Solari Cloud SDK (@solarisdk/sandbox) not wired; using local_fallback"
 
-        # 2. Fall back to local_fallback in an isolated temp dir with scrubbed environment allowlist
         with tempfile.TemporaryDirectory() as tmp_dir:
             if language == "python":
                 script_path = os.path.join(tmp_dir, "test_script.py")
@@ -141,6 +108,7 @@ class SolariSandboxTool:
         scrubbed_env["TMPDIR"] = cwd
         scrubbed_env["TMP"] = cwd
         scrubbed_env["TEMP"] = cwd
+        scrubbed_env["PYTHONDONTWRITEBYTECODE"] = "1"
         if extra_env:
             scrubbed_env.update(extra_env)
 

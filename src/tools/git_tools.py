@@ -133,6 +133,21 @@ class GitAnalysisTool:
         except Exception as e:
             return False, str(e)
 
+    @staticmethod
+    def _purge_caches(root_dir: str) -> None:
+        """Delete all __pycache__, .pytest_cache, and .pyc files so edits never read stale bytecode."""
+        for cur, dirs, files in os.walk(root_dir):
+            for d in list(dirs):
+                if d in ("__pycache__", ".pytest_cache"):
+                    shutil.rmtree(os.path.join(cur, d), ignore_errors=True)
+                    dirs.remove(d)
+            for fname in files:
+                if fname.endswith((".pyc", ".pyo")):
+                    try:
+                        os.remove(os.path.join(cur, fname))
+                    except OSError:
+                        pass
+
     def run_tests_on_copy(
         self,
         original_repo_dir: str,
@@ -147,10 +162,11 @@ class GitAnalysisTool:
                 temp_copy,
                 ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache"),
             )
+            self._purge_caches(temp_copy)
             res = self.sandbox.run_isolated_local_test(
                 test_cmd,
                 cwd=temp_copy,
-                extra_env={"PYTHONPATH": temp_copy},
+                extra_env={"PYTHONPATH": temp_copy, "PYTHONDONTWRITEBYTECODE": "1"},
             )
             res["verified_on_temp_copy"] = True
             return res
@@ -203,7 +219,12 @@ class GitAnalysisTool:
             self.run_git_command(["git", "commit", "-m", "initial state before patch"], cwd=temp_copy, internal=True, capture_output=True)
 
             # 1. Run tests before patch - MUST FAIL
-            before_res = self.sandbox.run_isolated_local_test(test_cmd, cwd=temp_copy, extra_env={"PYTHONPATH": temp_copy})
+            self._purge_caches(temp_copy)
+            before_res = self.sandbox.run_isolated_local_test(
+                test_cmd,
+                cwd=temp_copy,
+                extra_env={"PYTHONPATH": temp_copy, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
             before_failed = not before_res.get("success", False)
 
             # 2. Check and Apply patch
@@ -241,8 +262,13 @@ class GitAnalysisTool:
             diff_stat_proc = self.run_git_command(["git", "diff", "--stat", "HEAD"], cwd=temp_copy, internal=True, capture_output=True, text=True)
             git_diff_stat = diff_stat_proc.stdout.strip()
 
-            # 3. Run tests after patch - MUST PASS
-            after_res = self.sandbox.run_isolated_local_test(test_cmd, cwd=temp_copy, extra_env={"PYTHONPATH": temp_copy})
+            # 3. Purge any bytecode caches before running tests after patch - MUST PASS
+            self._purge_caches(temp_copy)
+            after_res = self.sandbox.run_isolated_local_test(
+                test_cmd,
+                cwd=temp_copy,
+                extra_env={"PYTHONPATH": temp_copy, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
             after_passed = after_res.get("success", False)
 
             from src.safety.guardrails import GuardrailEngine
