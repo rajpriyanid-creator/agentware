@@ -9,6 +9,7 @@ import time
 from typing import Dict, Any, List, Optional
 import requests
 
+from src.safety.guardrails import popen_validated_subprocess, run_validated_subprocess, validate_command_argv
 from src.safety.kill_switch import KillSwitchController
 
 
@@ -79,12 +80,23 @@ class SolariSandboxTool:
 
         # 2. Fall back to local_fallback in an isolated temp dir with scrubbed environment allowlist
         with tempfile.TemporaryDirectory() as tmp_dir:
-            file_name = "test_script.py" if language == "python" else "test_script.js"
-            script_path = os.path.join(tmp_dir, file_name)
-            with open(script_path, "w", encoding="utf-8") as f:
-                f.write(code_snippet)
+            if language == "python":
+                script_path = os.path.join(tmp_dir, "test_script.py")
+                stripped = code_snippet.lstrip()
+                if stripped.startswith("def test_"):
+                    py_body = code_snippet
+                else:
+                    indented = "\n".join("    " + line if line.strip() else "" for line in code_snippet.splitlines())
+                    py_body = f"def test_sandbox_snippet():\n{indented}\n"
+                with open(script_path, "w", encoding="utf-8") as f:
+                    f.write(py_body)
+                cmd = [sys.executable, "-m", "pytest", "-q", script_path]
+            else:
+                script_path = os.path.join(tmp_dir, "test_script.js")
+                with open(script_path, "w", encoding="utf-8") as f:
+                    f.write(code_snippet)
+                cmd = ["node", script_path]
 
-            cmd = [sys.executable, script_path] if language == "python" else ["node", script_path]
             local_res = self.run_isolated_local_test(cmd, cwd=tmp_dir)
             local_res["sandbox_mode"] = "local_fallback"
             local_res["solari_fallback_reason"] = solari_err
@@ -107,6 +119,17 @@ class SolariSandboxTool:
                 "aborted": True,
                 "error": f"Aborted by kill switch: {self.kill_switch.abort_reason}",
                 "duration_ms": 0.0,
+                "sandbox_mode": "local_fallback",
+            }
+
+        # Enforce single central argv guardrail validator before building env or spawning
+        cmd_ok, cmd_violations = validate_command_argv(cmd)
+        if not cmd_ok:
+            return {
+                "success": False,
+                "rejected_by_guardrail": True,
+                "error": f"Guardrail blocked command: {cmd_violations[0].description}",
+                "duration_ms": (time.perf_counter() - t0) * 1000,
                 "sandbox_mode": "local_fallback",
             }
 
@@ -139,7 +162,7 @@ class SolariSandboxTool:
             kwargs["preexec_fn"] = os.setsid
 
         try:
-            proc = subprocess.Popen(final_cmd, **kwargs)
+            proc = popen_validated_subprocess(final_cmd, **kwargs)
             self.kill_switch.register_process(proc)
 
             stdout, stderr = proc.communicate(timeout=timeout)
@@ -158,8 +181,9 @@ class SolariSandboxTool:
         except subprocess.TimeoutExpired:
             if sys.platform == "win32":
                 try:
-                    subprocess.run(
+                    run_validated_subprocess(
                         ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        allow_taskkill=True,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         check=False,

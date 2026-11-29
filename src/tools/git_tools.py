@@ -8,6 +8,7 @@ import tempfile
 import time
 from typing import Dict, Any, List, Optional, Tuple
 
+from src.safety.guardrails import INTERNAL_GIT_SUBCOMMANDS, run_validated_subprocess, validate_command_argv
 from src.tools.sandbox_tools import SolariSandboxTool
 
 
@@ -73,14 +74,32 @@ class GitAnalysisTool:
             "has_critical_failure": len(error_lines) > 0,
         }
 
+    def run_git_command(
+        self,
+        argv: List[str],
+        cwd: Optional[str] = None,
+        *,
+        internal: bool = False,
+        **kwargs: Any,
+    ) -> subprocess.CompletedProcess:
+        """Execute any git subprocess strictly via the central argv validator (shell=False)."""
+        allowed = INTERNAL_GIT_SUBCOMMANDS if internal else None
+        return run_validated_subprocess(
+            argv,
+            allowed_git_subcommands=allowed,
+            cwd=cwd,
+            **kwargs,
+        )
+
     def validate_patch(self, repo_dir: str, patch_diff: str) -> Tuple[bool, Optional[str]]:
         """Validate patch syntax using git apply --check with CRLF normalization."""
         try:
             normalized_patch = patch_diff.replace("\r\n", "\n")
             cmd = ["git", "apply", "--check", "--whitespace=nowarn", "--ignore-whitespace", "-"]
-            res = subprocess.run(
+            res = self.run_git_command(
                 cmd,
                 cwd=repo_dir,
+                internal=True,
                 input=normalized_patch,
                 text=True,
                 capture_output=True,
@@ -97,9 +116,10 @@ class GitAnalysisTool:
         try:
             normalized_patch = patch_diff.replace("\r\n", "\n")
             cmd = ["git", "apply", "--whitespace=nowarn", "--ignore-whitespace", "-"]
-            res = subprocess.run(
+            res = self.run_git_command(
                 cmd,
                 cwd=repo_dir,
+                internal=True,
                 input=normalized_patch,
                 text=True,
                 capture_output=True,
@@ -174,11 +194,11 @@ class GitAnalysisTool:
             shutil.copytree(temp_copy, pristine_backup)
 
             # Initialize ephemeral git repo on temp copy so git apply commands execute reliably
-            subprocess.run(["git", "init"], cwd=temp_copy, capture_output=True)
-            subprocess.run(["git", "config", "user.name", "AegisFlow Bot"], cwd=temp_copy, capture_output=True)
-            subprocess.run(["git", "config", "user.email", "bot@aegisflow.local"], cwd=temp_copy, capture_output=True)
-            subprocess.run(["git", "add", "."], cwd=temp_copy, capture_output=True)
-            subprocess.run(["git", "commit", "-m", "initial state before patch"], cwd=temp_copy, capture_output=True)
+            self.run_git_command(["git", "init"], cwd=temp_copy, internal=True, capture_output=True)
+            self.run_git_command(["git", "config", "user.name", "AegisFlow Bot"], cwd=temp_copy, internal=True, capture_output=True)
+            self.run_git_command(["git", "config", "user.email", "bot@aegisflow.local"], cwd=temp_copy, internal=True, capture_output=True)
+            self.run_git_command(["git", "add", "."], cwd=temp_copy, internal=True, capture_output=True)
+            self.run_git_command(["git", "commit", "-m", "initial state before patch"], cwd=temp_copy, internal=True, capture_output=True)
 
             # 1. Run tests before patch - MUST FAIL
             before_res = self.sandbox.run_isolated_local_test(test_cmd, cwd=temp_copy, extra_env={"PYTHONPATH": temp_copy})
@@ -216,7 +236,7 @@ class GitAnalysisTool:
                         shutil.copy2(src_f, dst_f)
 
             # Compute git diff stat on applied patch
-            diff_stat_proc = subprocess.run(["git", "diff", "--stat", "HEAD"], cwd=temp_copy, capture_output=True, text=True)
+            diff_stat_proc = self.run_git_command(["git", "diff", "--stat", "HEAD"], cwd=temp_copy, internal=True, capture_output=True, text=True)
             git_diff_stat = diff_stat_proc.stdout.strip()
 
             # 3. Run tests after patch - MUST PASS

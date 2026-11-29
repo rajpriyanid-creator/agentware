@@ -5,6 +5,7 @@ import shutil
 import sys
 import time
 from typing import Dict, Any, List, Optional
+from src.safety.guardrails import popen_validated_subprocess, validate_command_argv
 from src.safety.kill_switch import KillSwitchController
 
 
@@ -56,6 +57,15 @@ class KeenableSearchTool:
 
         try:
             cmd = [self.cli_path, "search", "--max-results", str(max_results), "--", query]
+            cmd_ok, cmd_violations = validate_command_argv(cmd, allow_keenable=True)
+            if not cmd_ok:
+                return {
+                    "success": False,
+                    "rejected_by_guardrail": True,
+                    "error": f"Guardrail blocked command: {cmd_violations[0].description}",
+                    "query": query,
+                    "duration_ms": (time.perf_counter() - t0) * 1000,
+                }
             env = {k: os.environ[k] for k in SAFE_CLI_ENV_ALLOWLIST if k in os.environ}
             if self.api_key:
                 env["KEENABLE_API_KEY"] = self.api_key
@@ -71,7 +81,7 @@ class KeenableSearchTool:
             else:
                 kwargs["preexec_fn"] = os.setsid
 
-            proc = subprocess.Popen(cmd, **kwargs)
+            proc = popen_validated_subprocess(cmd, allow_keenable=True, **kwargs)
             self.kill_switch.register_process(proc)
 
             stdout, stderr = proc.communicate(timeout=15)
@@ -141,6 +151,15 @@ class KeenableSearchTool:
 
         try:
             cmd = [self.cli_path, "fetch", "--", url]
+            cmd_ok, cmd_violations = validate_command_argv(cmd, allow_keenable=True)
+            if not cmd_ok:
+                return {
+                    "success": False,
+                    "rejected_by_guardrail": True,
+                    "error": f"Guardrail blocked command: {cmd_violations[0].description}",
+                    "url": url,
+                    "duration_ms": (time.perf_counter() - t0) * 1000,
+                }
             env = {k: os.environ[k] for k in SAFE_CLI_ENV_ALLOWLIST if k in os.environ}
             if self.api_key:
                 env["KEENABLE_API_KEY"] = self.api_key
@@ -156,7 +175,7 @@ class KeenableSearchTool:
             else:
                 kwargs["preexec_fn"] = os.setsid
 
-            proc = subprocess.Popen(cmd, **kwargs)
+            proc = popen_validated_subprocess(cmd, allow_keenable=True, **kwargs)
             self.kill_switch.register_process(proc)
 
             stdout, stderr = proc.communicate(timeout=15)

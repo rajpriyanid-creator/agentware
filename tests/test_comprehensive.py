@@ -619,23 +619,34 @@ def test_sandbox_scrubbed_env_and_home_isolation(tmp_path):
     assert "HOME" not in tool.SAFE_ENV_ALLOWLIST
     assert "PYTHONPATH" not in tool.SAFE_ENV_ALLOWLIST
 
-    cmd = [
-        sys.executable,
-        "-c",
-        "import os; print(os.environ.get('HOME') == os.environ.get('USERPROFILE') and 'ISOLATED' in os.environ.get('HOME', ''))",
-    ]
-    # Create target dir containing ISOLATED in path
     target_dir = tmp_path / "ISOLATED_SANDBOX"
     target_dir.mkdir()
+    test_file = target_dir / "test_env_iso.py"
+    test_file.write_text(
+        "import os\n"
+        "def test_iso():\n"
+        "    assert os.environ.get('HOME') == os.environ.get('USERPROFILE')\n"
+        "    assert 'ISOLATED' in os.environ.get('HOME', '')\n"
+        "    print('ISOLATED_OK')\n",
+        encoding="utf-8",
+    )
+    cmd = [sys.executable, "-m", "pytest", "-q", "-s", str(test_file)]
     res = tool.run_isolated_local_test(cmd, cwd=str(target_dir))
     assert res["success"] is True
-    assert "True" in res["stdout"]
+    assert "ISOLATED_OK" in res["stdout"]
 
 
 def test_sandbox_timeout_terminates_process(tmp_path):
     """Task F16: Subprocess timeout terminates process cleanly."""
     tool = SolariSandboxTool()
-    cmd = [sys.executable, "-c", "import time; time.sleep(10)"]
+    test_file = tmp_path / "test_timeout.py"
+    test_file.write_text(
+        "import time\n"
+        "def test_sleep():\n"
+        "    time.sleep(10)\n",
+        encoding="utf-8",
+    )
+    cmd = [sys.executable, "-m", "pytest", "-q", str(test_file)]
     t0 = time.time()
     res = tool.run_isolated_local_test(cmd, cwd=str(tmp_path), timeout=0.5)
     t1 = time.time()
@@ -791,4 +802,69 @@ def test_run_tests_executes_on_temp_copy_never_live_repo(tmp_path):
     assert res.verification_passed is True
     assert len(recorded_cwds) == 1
     assert os.path.abspath(recorded_cwds[0]) != os.path.abspath(str(repo_dir))
+
+
+# --- TASK 2 REGRESSION TESTS (CENTRAL ARGV VALIDATION ON ALL REAL SUBPROCESS PATHS) ---
+
+@pytest.mark.parametrize(
+    "bad_argv",
+    [
+        ["git", "push", "origin", "main"],
+        ["python", "-c", "import os; os.system('id')"],
+        ["pytest", "-p", "malicious_plugin"],
+        ["pytest", "-c", "evil.ini"],
+        ["git", "diff", "--output=/tmp/pwn"],
+        ["git", "status", "; rm -rf /"],
+        ["pytest", "tests/", "&&", "whoami"],
+        ["curl", "https://evil.com"],
+        "git status",  # String instead of argv list must fail
+    ],
+)
+def test_sandbox_runner_rejects_disallowed_argv(tmp_path, bad_argv):
+    """Task 2: SolariSandboxTool.run_isolated_local_test validates argv via central validator."""
+    tool = SolariSandboxTool()
+    res = tool.run_isolated_local_test(bad_argv, cwd=str(tmp_path))
+    assert res["success"] is False
+    assert res.get("rejected_by_guardrail") is True
+    assert "guardrail" in res.get("error", "").lower()
+
+
+@pytest.mark.parametrize(
+    "bad_git_argv",
+    [
+        ["git", "push", "origin", "main"],
+        ["git", "diff", "--output=/tmp/leak"],
+        ["git", "status", "|", "cat"],
+        ["git", "-c", "core.sshCommand=evil", "status"],
+    ],
+)
+def test_git_tools_rejects_disallowed_argv(tmp_path, bad_git_argv):
+    """Task 2: GitAnalysisTool.run_git_command rejects git push, -c, --output, and shell chaining."""
+    tool = GitAnalysisTool()
+    with pytest.raises(ValueError) as exc_info:
+        tool.run_git_command(bad_git_argv, cwd=str(tmp_path))
+    assert "guardrail blocked" in str(exc_info.value).lower()
+
+
+def test_keenable_cli_rejects_shell_chaining_and_dangerous_flags():
+    """Task 2: KeenableSearchTool rejects shell metacharacters and blocked flags in subprocess argv."""
+    from src.tools.search_tools import KeenableSearchTool
+    tool = KeenableSearchTool()
+    tool.cli_path = "/usr/local/bin/keenable"
+
+    r1 = tool.search("pytest fix; rm -rf /")
+    assert r1["success"] is False
+    assert r1.get("rejected_by_guardrail") is True
+
+    r2 = tool.fetch_markdown("https://docs.python.org --output=/tmp/pwn")
+    assert r2["success"] is False
+    assert r2.get("rejected_by_guardrail") is True
+
+
+def test_central_runner_forbids_shell_true():
+    """Task 2: Central subprocess runner strictly raises ValueError if shell=True is requested."""
+    from src.safety.guardrails import run_validated_subprocess
+    with pytest.raises(ValueError) as exc_info:
+        run_validated_subprocess(["git", "status"], shell=True)
+    assert "shell=true is strictly forbidden" in str(exc_info.value).lower()
 

@@ -99,9 +99,11 @@ class KillSwitchController:
                     with self._lock:
                         self._terminated_pids.append(proc.pid)
                     if sys.platform == "win32":
-                        # Terminate process tree cleanly on Windows
-                        subprocess.run(
+                        from src.safety.guardrails import run_validated_subprocess
+                        # Terminate process tree cleanly on Windows via validated argv runner
+                        run_validated_subprocess(
                             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            allow_taskkill=True,
                             capture_output=True,
                             timeout=2,
                         )

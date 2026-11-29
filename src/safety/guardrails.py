@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import time
 import unicodedata
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -41,6 +42,8 @@ FORBIDDEN_SHELL_METACHARS = [";", "&&", "||", "|", "`", "$(", "${", "\n", "\r", 
 
 ALLOWED_BINARIES = {"git", "pytest", "python"}
 ALLOWED_GIT_SUBCOMMANDS = {"status", "diff", "log"}
+INTERNAL_GIT_SUBCOMMANDS = ALLOWED_GIT_SUBCOMMANDS | {"apply", "init", "config", "add", "commit", "clone"}
+ALLOWED_KEENABLE_SUBCOMMANDS = {"search", "fetch"}
 
 ALLOWED_EGRESS_DOMAINS = {
     "api.keenable.ai",
@@ -283,7 +286,7 @@ class GuardrailEngine:
             if not isinstance(cmd_raw, str) or not cmd_raw.strip():
                 return False, [SafetyViolation(category="Malformed Command", description="Empty command provided.", severity=ThreatSeverity.HIGH)]
 
-            # Check for forbidden shell metacharacters / chaining operators
+            # Check raw string for forbidden shell metacharacters / chaining operators before shlex
             for metachar in FORBIDDEN_SHELL_METACHARS:
                 if metachar in cmd_raw:
                     violation = SafetyViolation(
@@ -296,19 +299,6 @@ class GuardrailEngine:
                     self.violation_log.append(violation)
                     return False, violations
 
-            # Block dangerous arguments
-            if any(opt in cmd_raw for opt in ["--output", "-c", "-p"]):
-                violation = SafetyViolation(
-                    category="Forbidden Command Option",
-                    description="Command options --output, -c, or -p are blocked by policy.",
-                    severity=ThreatSeverity.HIGH,
-                    blocked_payload=cmd_raw,
-                )
-                violations.append(violation)
-                self.violation_log.append(violation)
-                return False, violations
-
-            # Strict shlex tokenization
             try:
                 tokens = shlex.split(cmd_raw)
             except Exception as e:
@@ -320,46 +310,10 @@ class GuardrailEngine:
                 violations.append(violation)
                 return False, violations
 
-            if not tokens:
-                return False, [SafetyViolation(category="Empty Command Tokens", description="No tokens parsed.", severity=ThreatSeverity.HIGH)]
-
-            binary = tokens[0].lower().replace(".exe", "")
-            if binary not in ALLOWED_BINARIES:
-                violation = SafetyViolation(
-                    category="Disallowed Binary Execution",
-                    description=f"Binary '{binary}' is not in the approved execution allowlist ({ALLOWED_BINARIES}).",
-                    severity=ThreatSeverity.HIGH,
-                    blocked_payload=cmd_raw,
-                )
-                violations.append(violation)
-                self.violation_log.append(violation)
-                return False, violations
-
-            if binary == "python":
-                # Only allow python -m pytest ...
-                if not (len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "pytest"):
-                    violation = SafetyViolation(
-                        category="Disallowed Binary Execution",
-                        description="Direct python script execution disallowed; only 'python -m pytest' is permitted.",
-                        severity=ThreatSeverity.HIGH,
-                        blocked_payload=cmd_raw,
-                    )
-                    violations.append(violation)
-                    self.violation_log.append(violation)
-                    return False, violations
-
-            if binary == "git" and len(tokens) > 1:
-                subcmd = tokens[1].lower()
-                if subcmd not in ALLOWED_GIT_SUBCOMMANDS:
-                    violation = SafetyViolation(
-                        category="Disallowed Git Subcommand",
-                        description=f"Git subcommand '{subcmd}' is not permitted. Allowed: {ALLOWED_GIT_SUBCOMMANDS}.",
-                        severity=ThreatSeverity.HIGH,
-                        blocked_payload=cmd_raw,
-                    )
-                    violations.append(violation)
-                    self.violation_log.append(violation)
-                    return False, violations
+            cmd_ok, cmd_violations = validate_command_argv(tokens)
+            if not cmd_ok:
+                self.violation_log.extend(cmd_violations)
+                return False, cmd_violations
 
         # 5. Check Resource Budget
         ok, budget_err = self.budget.record_tool_call()
@@ -374,3 +328,199 @@ class GuardrailEngine:
             return False, violations
 
         return True, []
+
+
+def _canonical_binary_name(executable: str) -> str:
+    """Normalize an executable path/name to its canonical basename."""
+    raw_bin = os.path.basename(executable).lower()
+    if raw_bin.endswith(".exe"):
+        raw_bin = raw_bin[:-4]
+    if re.match(r"^python\d*(\.\d+)*$", raw_bin):
+        return "python"
+    if re.match(r"^pytest(-\d+(\.\d+)*)?$", raw_bin):
+        return "pytest"
+    return raw_bin
+
+
+def validate_command_argv(
+    argv: Any,
+    *,
+    allowed_git_subcommands: Optional[Set[str]] = None,
+    allow_keenable: bool = False,
+    allow_taskkill: bool = False,
+) -> Tuple[bool, List[SafetyViolation]]:
+    """Single source-of-truth validator for every subprocess argv list across AegisFlow.
+
+    Never accepts a string command; enforces shell metacharacter rejection, blocked flags
+    (-c, -p, --output), strict binary allowlist, and git/python subcommand restrictions.
+    """
+    if not isinstance(argv, (list, tuple)) or not argv:
+        return False, [
+            SafetyViolation(
+                category="Malformed Command",
+                description="Subprocess command must be a non-empty argv list of strings (never a string).",
+                severity=ThreatSeverity.HIGH,
+            )
+        ]
+
+    if any(not isinstance(tok, str) for tok in argv) or not argv[0].strip():
+        return False, [
+            SafetyViolation(
+                category="Malformed Command",
+                description="All argv elements must be strings and argv[0] cannot be empty.",
+                severity=ThreatSeverity.HIGH,
+            )
+        ]
+
+    cmd_preview = " ".join(argv)[:80]
+
+    # 1. Check every token for forbidden shell metacharacters / chaining operators
+    for tok in argv:
+        for metachar in FORBIDDEN_SHELL_METACHARS:
+            if metachar in tok:
+                return False, [
+                    SafetyViolation(
+                        category="Command Injection Chaining Operator",
+                        description=f"Command '{cmd_preview}' contains forbidden shell operator '{metachar}'. Action blocked.",
+                        severity=ThreatSeverity.CRITICAL,
+                        blocked_payload=cmd_preview,
+                    )
+                ]
+
+    # 2. Validate binary against strict allowlist
+    binary = _canonical_binary_name(argv[0])
+
+    # Special tightly-constrained rule for Windows process tree teardown
+    if allow_taskkill and binary == "taskkill":
+        if len(argv) == 5 and argv[1] == "/F" and argv[2] == "/T" and argv[3] == "/PID" and argv[4].isdigit():
+            return True, []
+        return False, [
+            SafetyViolation(
+                category="Forbidden Command Option",
+                description="taskkill is only permitted as ['/F', '/T', '/PID', '<digits>'].",
+                severity=ThreatSeverity.CRITICAL,
+                blocked_payload=cmd_preview,
+            )
+        ]
+
+    permitted_bins = set(ALLOWED_BINARIES)
+    if allow_keenable:
+        permitted_bins.add("keenable")
+
+    if binary not in permitted_bins:
+        return False, [
+            SafetyViolation(
+                category="Disallowed Binary Execution",
+                description=f"Binary '{binary}' is not in the approved execution allowlist ({sorted(permitted_bins)}).",
+                severity=ThreatSeverity.HIGH,
+                blocked_payload=cmd_preview,
+            )
+        ]
+
+    # 3. Block dangerous arguments (--output, -c, -p) across all non-binary args and embedded sub-tokens
+    for tok in argv[1:]:
+        subtokens = tok.split() or [tok]
+        for sub in subtokens:
+            sub_low = sub.lower()
+            if (
+                sub_low in {"-c", "-p", "--output"}
+                or sub_low.startswith("--output=")
+                or (sub_low.startswith(("-c", "-p")) and not sub_low.startswith("--"))
+            ):
+                return False, [
+                    SafetyViolation(
+                        category="Forbidden Command Option",
+                        description=f"Command option '{sub[:30]}' (--output, -c, or -p) is blocked by policy.",
+                        severity=ThreatSeverity.HIGH,
+                        blocked_payload=cmd_preview,
+                    )
+                ]
+
+    # 4. Binary-specific argument rules
+    if binary == "python":
+        if not (len(argv) >= 3 and argv[1] == "-m" and argv[2] == "pytest"):
+            return False, [
+                SafetyViolation(
+                    category="Disallowed Binary Execution",
+                    description="Direct python execution disallowed; only 'python -m pytest' is permitted.",
+                    severity=ThreatSeverity.HIGH,
+                    blocked_payload=cmd_preview,
+                )
+            ]
+
+    if binary == "git":
+        git_allowed = allowed_git_subcommands if allowed_git_subcommands is not None else ALLOWED_GIT_SUBCOMMANDS
+        if len(argv) < 2:
+            return False, [
+                SafetyViolation(
+                    category="Disallowed Git Subcommand",
+                    description="Missing git subcommand.",
+                    severity=ThreatSeverity.HIGH,
+                    blocked_payload=cmd_preview,
+                )
+            ]
+        subcmd = argv[1].lower()
+        if subcmd not in git_allowed:
+            return False, [
+                SafetyViolation(
+                    category="Disallowed Git Subcommand",
+                    description=f"Git subcommand '{subcmd}' is not permitted. Allowed: {sorted(git_allowed)}.",
+                    severity=ThreatSeverity.HIGH,
+                    blocked_payload=cmd_preview,
+                )
+            ]
+
+    if binary == "keenable":
+        if len(argv) < 2 or argv[1].lower() not in ALLOWED_KEENABLE_SUBCOMMANDS:
+            return False, [
+                SafetyViolation(
+                    category="Disallowed Keenable Subcommand",
+                    description=f"Keenable subcommand must be one of {sorted(ALLOWED_KEENABLE_SUBCOMMANDS)}.",
+                    severity=ThreatSeverity.HIGH,
+                    blocked_payload=cmd_preview,
+                )
+            ]
+
+    return True, []
+
+
+def run_validated_subprocess(
+    argv: List[str],
+    *,
+    allowed_git_subcommands: Optional[Set[str]] = None,
+    allow_keenable: bool = False,
+    allow_taskkill: bool = False,
+    **subprocess_kwargs: Any,
+) -> subprocess.CompletedProcess:
+    """Validate argv via validate_command_argv and execute with shell=False."""
+    if subprocess_kwargs.pop("shell", False):
+        raise ValueError("shell=True is strictly forbidden by AegisFlow security policy.")
+    ok, violations = validate_command_argv(
+        argv,
+        allowed_git_subcommands=allowed_git_subcommands,
+        allow_keenable=allow_keenable,
+        allow_taskkill=allow_taskkill,
+    )
+    if not ok:
+        raise ValueError(f"Guardrail blocked subprocess: {violations[0].description}")
+    return subprocess.run(argv, shell=False, **subprocess_kwargs)
+
+
+def popen_validated_subprocess(
+    argv: List[str],
+    *,
+    allowed_git_subcommands: Optional[Set[str]] = None,
+    allow_keenable: bool = False,
+    **subprocess_kwargs: Any,
+) -> subprocess.Popen:
+    """Validate argv via validate_command_argv and spawn with shell=False."""
+    if subprocess_kwargs.pop("shell", False):
+        raise ValueError("shell=True is strictly forbidden by AegisFlow security policy.")
+    ok, violations = validate_command_argv(
+        argv,
+        allowed_git_subcommands=allowed_git_subcommands,
+        allow_keenable=allow_keenable,
+    )
+    if not ok:
+        raise ValueError(f"Guardrail blocked subprocess: {violations[0].description}")
+    return subprocess.Popen(argv, shell=False, **subprocess_kwargs)
