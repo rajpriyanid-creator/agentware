@@ -25,6 +25,7 @@ class KillSwitchController:
                 cls._instance._terminated_pids: List[int] = []
                 cls._instance._sentinel_thread: Optional[threading.Thread] = None
                 cls._instance._stop_sentinel = threading.Event()
+                cls._instance._killed_event = threading.Event()
                 cls._instance._install_signal_handlers()
                 cls._instance._start_sentinel_watcher()
             return cls._instance
@@ -89,6 +90,7 @@ class KillSwitchController:
         with self._lock:
             self._is_triggered = True
             self._abort_reason = reason
+            self._killed_event.set()
             active_procs = list(self._active_processes)
             callbacks = list(self._cancel_callbacks)
 
@@ -133,11 +135,16 @@ class KillSwitchController:
         with self._lock:
             return list(self._terminated_pids)
 
+    def wait_or_killed(self, timeout: float) -> bool:
+        """Sleep up to timeout seconds, waking immediately (returning True) if kill switch fires."""
+        return self._killed_event.wait(timeout=timeout)
+
     def reset(self) -> None:
         """Reset state for clean execution or testing."""
         with self._lock:
             self._is_triggered = False
             self._abort_reason = None
+            self._killed_event.clear()
             self._cancel_callbacks.clear()
             self._active_processes.clear()
             self._terminated_pids.clear()

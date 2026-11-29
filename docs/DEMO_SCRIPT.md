@@ -51,7 +51,7 @@
 - **Exact Commands to Type**:
   ```bash
   ./run kill-test
-  python -m src.cli verify --trace traces/samples/ci_failure_fix.jsonl --expect-final-hash 47cc162f75ee30b1d061a2e1cb36c948d595a2309f557018c92c1334237c5c67
+  python -m src.cli verify --trace traces/samples/ci_failure_fix.jsonl --expect-final-hash ab4055fd97d235b19c945a523d7c9106f1fb1666b6f84b3dd376b754914a655a
   cp traces/samples/ci_failure_fix.jsonl /tmp/tampered.jsonl && sed -i 's/COMPLETED/FAKE/g' /tmp/tampered.jsonl
   python -m src.cli verify --trace /tmp/tampered.jsonl
   ```

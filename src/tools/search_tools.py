@@ -5,7 +5,7 @@ import shutil
 import sys
 import time
 from typing import Dict, Any, List, Optional
-from src.safety.guardrails import popen_validated_subprocess, validate_command_argv
+from src.safety.guardrails import popen_validated_subprocess, validate_command_argv, validate_keenable_fetch_url
 from src.safety.kill_switch import KillSwitchController
 
 
@@ -139,6 +139,16 @@ class KeenableSearchTool:
                 "error": f"Aborted by kill switch: {self.kill_switch.abort_reason}",
                 "url": url,
                 "duration_ms": 0.0,
+            }
+
+        url_ok, url_err = validate_keenable_fetch_url(url)
+        if not url_ok:
+            return {
+                "success": False,
+                "rejected_by_guardrail": True,
+                "error": f"Guardrail blocked URL: {url_err}",
+                "url": url,
+                "duration_ms": (time.perf_counter() - t0) * 1000,
             }
 
         if not self.cli_path:

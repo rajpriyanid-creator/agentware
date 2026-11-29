@@ -11,7 +11,7 @@ import re
 import time
 import zipfile
 from typing import Any, Dict, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -20,6 +20,17 @@ from src.safety.kill_switch import KillSwitchController
 from src.tools.sandbox_tools import SolariSandboxTool
 
 MAX_LOG_BYTES = 2 * 1024 * 1024  # 2 MB cap matching AegisFlow input gate
+MAX_ZIP_MEMBERS = 200
+MAX_REDIRECTS = 3
+GITHUB_LOG_REDIRECT_HOSTS = {
+    "api.github.com",
+    "pipelines.actions.githubusercontent.com",
+    "objects.githubusercontent.com",
+}
+GITHUB_LOG_REDIRECT_SUFFIXES = (
+    ".blob.core.windows.net",
+    ".actions.githubusercontent.com",
+)
 OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 RUN_ID_RE = re.compile(r"^\d+$")
 GITHUB_URL_RE = re.compile(
@@ -56,29 +67,65 @@ class GitHubCITool:
         self.token = token or os.getenv("GITHUB_TOKEN")
         self.kill_switch = KillSwitchController()
 
-    def _headers(self) -> Dict[str, str]:
+    def _headers(self, include_auth: bool = True) -> Dict[str, str]:
         headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": "AegisFlow-CI-Triage/1.0",
             "X-GitHub-Api-Version": "2022-11-28",
         }
-        if self.token:
+        if include_auth and self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         return headers
 
     @staticmethod
-    def _assert_egress_allowed(url: str) -> None:
-        host = (urlparse(url).hostname or "").lower()
-        if host not in ALLOWED_EGRESS_DOMAINS:
-            raise ValueError(f"Blocked unapproved egress domain: {host}")
+    def _assert_egress_allowed(url: str, *, is_redirect: bool = False) -> None:
+        parsed = urlparse(url)
+        if parsed.scheme.lower() != "https" or parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise ValueError(f"Blocked unapproved egress URL: {url}")
+        host = (parsed.hostname or "").lower()
+        if not host:
+            raise ValueError(f"Blocked egress URL with empty host: {url}")
+        if not is_redirect:
+            if host not in ALLOWED_EGRESS_DOMAINS:
+                raise ValueError(f"Blocked unapproved egress domain: {host}")
+            return
+        if host in GITHUB_LOG_REDIRECT_HOSTS or any(
+            host.endswith(sfx) and len(host) > len(sfx) for sfx in GITHUB_LOG_REDIRECT_SUFFIXES
+        ):
+            return
+        raise ValueError(f"Blocked unapproved GitHub redirect host: {host}")
+
+    def _get_with_bounded_redirects(self, url: str, *, stream: bool = True) -> requests.Response:
+        """Issue HTTPS GET with allow_redirects=False, following <=3 allowlisted hops without forwarding Authorization."""
+        current_url = url
+        initial_host = (urlparse(url).hostname or "").lower()
+        for hop in range(MAX_REDIRECTS + 1):
+            self._assert_egress_allowed(current_url, is_redirect=(hop > 0))
+            if self.kill_switch.is_triggered:
+                raise RuntimeError(f"Aborted by kill switch: {self.kill_switch.abort_reason}")
+            cur_host = (urlparse(current_url).hostname or "").lower()
+            include_auth = cur_host == initial_host
+            resp = requests.get(
+                current_url,
+                headers=self._headers(include_auth=include_auth),
+                timeout=15,
+                stream=stream,
+                allow_redirects=False,
+            )
+            if resp.status_code in (301, 302, 307, 308):
+                if hop >= MAX_REDIRECTS:
+                    raise ValueError("Blocked GitHub request: exceeded maximum 3 redirects.")
+                loc = resp.headers.get("Location") or ""
+                if not loc:
+                    raise ValueError("Blocked GitHub redirect with empty Location header.")
+                current_url = urljoin(current_url, loc)
+                continue
+            return resp
+        raise ValueError("Blocked GitHub request: redirect loop exceeded limit.")
 
     def _download_bounded_text(self, url: str) -> Tuple[int, str]:
-        """Download response text up to MAX_LOG_BYTES without following arbitrary unapproved redirects manually."""
-        self._assert_egress_allowed(url)
-        if self.kill_switch.is_triggered:
-            raise RuntimeError(f"Aborted by kill switch: {self.kill_switch.abort_reason}")
-
-        resp = requests.get(url, headers=self._headers(), timeout=15, stream=True)
+        """Download response text up to MAX_LOG_BYTES with strict redirect & zip-bomb guards."""
+        resp = self._get_with_bounded_redirects(url, stream=True)
         if resp.status_code != 200:
             return resp.status_code, ""
 
@@ -103,15 +150,24 @@ class GitHubCITool:
         if raw_bytes[:2] == b"PK":
             extracted_parts = []
             with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                infos = zf.infolist()
+                if len(infos) > MAX_ZIP_MEMBERS:
+                    raise ValueError(f"INPUT_TOO_LARGE: GitHub CI log archive exceeds {MAX_ZIP_MEMBERS} members.")
+                if any(info.flag_bits & 0x1 for info in infos):
+                    raise ValueError("Blocked GitHub CI log archive: encrypted zip members are not allowed.")
+                if sum(info.file_size for info in infos) > MAX_LOG_BYTES:
+                    raise ValueError("INPUT_TOO_LARGE: GitHub CI log archive uncompressed size exceeds 2 MB cap.")
+
                 accum = 0
-                for name in sorted(zf.namelist()):
-                    if name.endswith("/"):
+                for info in sorted(infos, key=lambda i: i.filename):
+                    if info.is_dir():
                         continue
-                    data = zf.read(name)
+                    with zf.open(info, "r") as member_fp:
+                        data = member_fp.read((MAX_LOG_BYTES - accum) + 1)
                     accum += len(data)
                     if accum > MAX_LOG_BYTES:
                         raise ValueError("INPUT_TOO_LARGE: Extracted GitHub CI logs exceed 2 MB cap.")
-                    extracted_parts.append(f"=== {name} ===\n" + data.decode("utf-8", errors="replace"))
+                    extracted_parts.append(f"=== {info.filename} ===\n" + data.decode("utf-8", errors="replace"))
             return 200, "\n".join(extracted_parts)
 
         return 200, raw_bytes.decode("utf-8", errors="replace")
@@ -127,7 +183,7 @@ class GitHubCITool:
         if self.kill_switch.is_triggered:
             return {"success": False, "error": f"Aborted by kill switch: {self.kill_switch.abort_reason}"}
 
-        resp = requests.get(jobs_url, headers=self._headers(), timeout=15)
+        resp = self._get_with_bounded_redirects(jobs_url, stream=False)
         if resp.status_code != 200:
             err_msg = f"GitHub API HTTP {resp.status_code} fetching jobs for {repo_slug} run {run_str}"
             return {"success": False, "error": err_msg, "status_code": resp.status_code, "duration_ms": (time.perf_counter() - t0) * 1000}

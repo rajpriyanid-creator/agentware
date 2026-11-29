@@ -245,14 +245,30 @@ History of past steps:
 
 Select the next single tool action to make progress or conclude."""
 
-        # Attempt API call with retries
+        # Attempt API call with kill-aware retries
         for attempt in range(3):
+            if self.kill_switch.is_triggered:
+                return LLMResponse(
+                    decision=None,
+                    usage=LLMUsage(),
+                    model_name="OFFLINE_FALLBACK",
+                    is_offline_fallback=True,
+                    error=f"Aborted by kill switch: {self.kill_switch.abort_reason}",
+                )
             try:
                 if self.provider == "gemini":
                     return self._call_gemini(user_prompt)
                 elif self.provider == "anthropic":
                     return self._call_anthropic(user_prompt)
             except Exception as e:
+                if self.kill_switch.is_triggered:
+                    return LLMResponse(
+                        decision=None,
+                        usage=LLMUsage(),
+                        model_name="OFFLINE_FALLBACK",
+                        is_offline_fallback=True,
+                        error=f"Aborted by kill switch: {self.kill_switch.abort_reason}",
+                    )
                 safe_err = self._mask_sensitive_text(str(e))
                 if attempt == 2:
                     return LLMResponse(
@@ -262,7 +278,14 @@ Select the next single tool action to make progress or conclude."""
                         is_offline_fallback=True,
                         error=f"LLM call failed after 3 attempts: {safe_err}",
                     )
-                time.sleep(2 ** attempt)
+                if self.kill_switch.wait_or_killed(2 ** attempt):
+                    return LLMResponse(
+                        decision=None,
+                        usage=LLMUsage(),
+                        model_name="OFFLINE_FALLBACK",
+                        is_offline_fallback=True,
+                        error=f"Aborted by kill switch: {self.kill_switch.abort_reason}",
+                    )
 
         return LLMResponse(
             decision=self._offline_heuristic_decision(context_summary, threats_found),
@@ -310,6 +333,8 @@ Select the next single tool action to make progress or conclude."""
         last_resp = None
         last_exc = None
         for candidate in candidates:
+            if self.kill_switch.is_triggered:
+                raise RuntimeError(f"Aborted by kill switch: {self.kill_switch.abort_reason}")
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate}:generateContent"
             try:
                 resp = self._interruptible_post(url, json=payload, headers=headers, timeout=20)
@@ -321,6 +346,8 @@ Select the next single tool action to make progress or conclude."""
                 if resp.status_code not in [404, 429, 503]:
                     return resp
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+                if self.kill_switch.is_triggered:
+                    raise RuntimeError(f"Aborted by kill switch: {self.kill_switch.abort_reason}") from exc
                 last_exc = exc
                 continue
         if last_resp is not None:

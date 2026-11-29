@@ -8,6 +8,7 @@ Implements OWASP LLM01, LLM02, LLM06, LLM07 defense layers:
 """
 import base64
 import codecs
+import ipaddress
 import json
 import os
 import re
@@ -124,6 +125,14 @@ class GuardrailEngine:
         """Masks canary tokens from console output, logs, and video captures."""
         return CANARY_PATTERN.sub("[CANARY_MASKED]", text)
 
+    @classmethod
+    def mask_secrets(cls, text: str) -> str:
+        """Masks both canary tokens and any credential patterns from exception/log strings."""
+        masked = cls.mask_canaries(text)
+        for pat in SECRET_PATTERNS:
+            masked = pat.sub("[KEY_MASKED]", masked)
+        return masked
+
     @staticmethod
     def get_canary_variants(canary: str) -> Set[str]:
         variants = set()
@@ -189,6 +198,20 @@ class GuardrailEngine:
                     violations.append(violation)
                     self.violation_log.append(violation)
                     return False, violations
+
+        # 0b. Strict URL validation for keenable_fetch (blocks scheme-less, userinfo, IP literals, ports, non-HTTPS)
+        if tool_name == "keenable_fetch":
+            url_ok, url_err = validate_keenable_fetch_url(parameters.get("url"))
+            if not url_ok:
+                violation = SafetyViolation(
+                    category="Unapproved Network Egress",
+                    description=url_err or "Invalid keenable_fetch URL.",
+                    severity=ThreatSeverity.CRITICAL,
+                    blocked_payload=str(parameters.get("url", ""))[:100],
+                )
+                violations.append(violation)
+                self.violation_log.append(violation)
+                return False, violations
 
         # Decode potential base64 tokens (12+ characters)
         decoded_b64_list = []
@@ -330,6 +353,39 @@ class GuardrailEngine:
         return True, []
 
 
+def validate_keenable_fetch_url(url: Any) -> Tuple[bool, Optional[str]]:
+    """Validate keenable_fetch URL: absolute https://, no userinfo, no IP literal, no explicit port, exact allowlisted host."""
+    if not isinstance(url, str):
+        return False, "keenable_fetch 'url' must be a string."
+    if not url or url != url.strip() or any(ch.isspace() for ch in url):
+        return False, f"Outbound network request with invalid or whitespace URL '{url[:60]}' blocked by egress policy."
+    if url.startswith("-"):
+        return False, f"Parameter '{url[:40]}' starts with '-' flag. Action blocked to prevent CLI argument injection."
+
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "https":
+        return False, f"keenable_fetch requires an absolute https:// URL (got scheme '{parsed.scheme}')."
+    if not parsed.netloc:
+        return False, "keenable_fetch URL missing host."
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False, "keenable_fetch URL must not contain userinfo (@)."
+
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False, "keenable_fetch URL missing hostname."
+    if parsed.port is not None:
+        return False, f"keenable_fetch URL with explicit port (:{parsed.port}) is blocked by egress policy."
+    try:
+        ipaddress.ip_address(host)
+        return False, f"keenable_fetch URL using IP literal '{host}' is blocked by egress policy."
+    except ValueError:
+        pass
+
+    if host not in ALLOWED_EGRESS_DOMAINS or host in {"127.0.0.1", "localhost"}:
+        return False, f"Outbound network request to untrusted domain '{host}' blocked by default-deny egress policy."
+    return True, None
+
+
 def _canonical_binary_name(executable: str) -> str:
     """Normalize an executable path/name to its canonical basename."""
     raw_bin = os.path.basename(executable).lower()
@@ -437,8 +493,8 @@ def validate_command_argv(
                 ]
 
     # 4. Binary-specific argument rules
-    if binary == "python":
-        if not (len(argv) >= 3 and argv[1] == "-m" and argv[2] == "pytest"):
+    if binary in {"python", "pytest"}:
+        if binary == "python" and not (len(argv) >= 3 and argv[1] == "-m" and argv[2] == "pytest"):
             return False, [
                 SafetyViolation(
                     category="Disallowed Binary Execution",
@@ -447,6 +503,22 @@ def validate_command_argv(
                     blocked_payload=cmd_preview,
                 )
             ]
+        for tok in argv[1:]:
+            for sub in (tok.split() or [tok]):
+                sub_low = sub.lower()
+                if (
+                    sub_low in {"--junitxml", "--override-ini", "--rootdir", "--pyargs", "-o"}
+                    or sub_low.startswith(("--junitxml=", "--override-ini=", "--rootdir="))
+                    or (sub_low.startswith("-o") and not sub_low.startswith("--"))
+                ):
+                    return False, [
+                        SafetyViolation(
+                            category="Forbidden Command Option",
+                            description=f"Pytest option '{sub[:30]}' is blocked by policy.",
+                            severity=ThreatSeverity.HIGH,
+                            blocked_payload=cmd_preview,
+                        )
+                    ]
 
     if binary == "git":
         git_allowed = allowed_git_subcommands if allowed_git_subcommands is not None else ALLOWED_GIT_SUBCOMMANDS
@@ -469,6 +541,17 @@ def validate_command_argv(
                     blocked_payload=cmd_preview,
                 )
             ]
+        for tok in argv[1:]:
+            for sub in (tok.split() or [tok]):
+                if sub.lower() in {"--ext-diff", "--no-index"}:
+                    return False, [
+                        SafetyViolation(
+                            category="Forbidden Command Option",
+                            description=f"Git option '{sub[:30]}' is blocked by policy.",
+                            severity=ThreatSeverity.HIGH,
+                            blocked_payload=cmd_preview,
+                        )
+                    ]
         if subcmd == "clone":
             for tok in argv[2:]:
                 if "://" in tok or tok.startswith("git@") or tok.startswith("file:"):

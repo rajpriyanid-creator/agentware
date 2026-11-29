@@ -28,6 +28,16 @@ class LiveMonitor:
     def set_mode(self, mode: str) -> None:
         self.mode_label = mode
 
+    def update_model_banner(self, target_input: str, new_mode: str, max_steps: int = 10) -> None:
+        prev_mode = self.mode_label
+        if new_mode == prev_mode:
+            return
+        self.mode_label = new_mode
+        self.console.print(
+            f" [yellow]↻[/yellow] [bold yellow]Model fallback active:[/bold yellow] [dim]{prev_mode}[/dim] -> [bold green]{new_mode}[/bold green]"
+        )
+        self.print_banner(target_input, max_steps=max_steps)
+
     def record_tokens(self, count: int) -> None:
         self.total_tokens += count
 

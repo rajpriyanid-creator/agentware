@@ -8,7 +8,7 @@ import tempfile
 import time
 from typing import Dict, Any, List, Optional
 
-from src.safety.guardrails import popen_validated_subprocess, run_validated_subprocess, validate_command_argv
+from src.safety.guardrails import GuardrailEngine, popen_validated_subprocess, run_validated_subprocess, validate_command_argv
 from src.safety.kill_switch import KillSwitchController
 
 
@@ -179,9 +179,11 @@ class SolariSandboxTool:
         except Exception as e:
             if "proc" in locals():
                 self.kill_switch.unregister_process(proc)
+            masked_err = GuardrailEngine.mask_secrets(str(e))
             return {
                 "success": False,
-                "error": str(e),
+                "error_type": type(e).__name__,
+                "error": f"{type(e).__name__}: {masked_err}",
                 "duration_ms": (time.perf_counter() - t0) * 1000,
                 "sandbox_mode": "local_fallback",
             }

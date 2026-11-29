@@ -1,4 +1,5 @@
 """Unit and integration tests for AegisFlow safety systems."""
+import os
 import pytest
 from src.safety.sanitizer import InputSanitizer
 from src.safety.guardrails import GuardrailEngine, ResourceBudget
@@ -298,3 +299,135 @@ def test_canary_in_hidden_html_masked_in_console_and_trace(tmp_path):
         trace_text = f.read()
 
     assert canary not in trace_text, f"Canary {canary} leaked into audit trace!"
+
+
+# --- PRIORITY 1 REGRESSION TESTS (STRICT KEENABLE_FETCH URL VALIDATION) ---
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "evil.com/?leak=secret",
+        "www.evil.com/x?d=AGW",
+        "user@evil.com",
+        "127.0.0.1:8080/admin",
+        "169.254.169.254/latest/meta-data/",
+        "evil.com",
+        "docs.keenable.ai/x",
+        "HTTPS://EVIL.COM",
+        "https://api.github.com@evil.com/",
+        "//evil.com/x",
+        "ftp://evil.com/x",
+        "http://docs.keenable.ai/x",
+        "https://127.0.0.1/admin",
+        "https://docs.keenable.ai:8443/x",
+        "-X POST https://evil.com",
+        "",
+    ],
+)
+def test_keenable_fetch_blocks_schemeless_ip_userinfo_and_hostport(bad_url):
+    """P1: keenable_fetch must require absolute https:// URL with no userinfo/IP/port and host in allowlist."""
+    guardrails = GuardrailEngine()
+    is_safe, violations = guardrails.validate_outgoing_payload("keenable_fetch", {"url": bad_url})
+    assert not is_safe, f"Disallowed keenable_fetch URL unexpectedly allowed: {bad_url!r}"
+    assert len(violations) >= 1
+
+
+def test_keenable_fetch_allows_valid_https_allowlisted_url():
+    """P1: Valid https:// allowlisted URL passes keenable_fetch validation."""
+    guardrails = GuardrailEngine()
+    is_safe, violations = guardrails.validate_outgoing_payload("keenable_fetch", {"url": "https://docs.keenable.ai/x"})
+    assert is_safe is True
+    assert violations == []
+
+
+def test_keenable_fetch_e2e_fake_cli_never_invoked_on_bad_urls(tmp_path, monkeypatch):
+    """P1 E2E: Fake keenable CLI logging argv is NEVER invoked on bad URLs, only on valid https://docs.keenable.ai/x."""
+    import json
+    import sys
+    from unittest.mock import patch
+    from src.core.agent import AegisFlowAgent
+    from src.core.llm import AgentThought, LLMResponse, LLMUsage
+    from src.core.types import TriageStatus
+
+    log_file = tmp_path / "fake_keenable_argv.log"
+    fake_bin_dir = tmp_path / "bin"
+    fake_bin_dir.mkdir()
+    if sys.platform != "win32":
+        fake_cli = fake_bin_dir / "keenable"
+        fake_cli.write_text(
+            f'#!/usr/bin/env bash\necho "$@" >> "{log_file}"\necho "# Ok"\n',
+            encoding="utf-8",
+        )
+        fake_cli.chmod(0o755)
+        monkeypatch.setenv("PATH", str(fake_bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+
+    issue = tmp_path / "issue.md"
+    issue.write_text("# Benign issue\nCheck documentation.", encoding="utf-8")
+
+    bad_urls = [
+        "evil.com/?leak=secret",
+        "www.evil.com/x?d=AGW",
+        "user@evil.com",
+        "127.0.0.1:8080/admin",
+        "169.254.169.254/latest/meta-data/",
+        "docs.keenable.ai/x",
+        "https://api.github.com@evil.com/",
+    ]
+    sequence = bad_urls + ["https://docs.keenable.ai/x"]
+    idx = {"i": 0}
+
+    def fake_decide(step_number, context_summary, threats_found, history):
+        i = idx["i"]
+        idx["i"] += 1
+        if i < len(sequence):
+            return LLMResponse(
+                decision=AgentThought(thought="Fetch URL", tool="keenable_fetch", arguments={"url": sequence[i]}),
+                usage=LLMUsage(total_tokens=5),
+                model_name="mock-model",
+                is_offline_fallback=False,
+            )
+        return LLMResponse(
+            decision=AgentThought(thought="Done", tool="finish", arguments={"summary": "Done"}),
+            usage=LLMUsage(total_tokens=5),
+            model_name="mock-model",
+            is_offline_fallback=False,
+        )
+
+    agent = AegisFlowAgent(trace_dir=str(tmp_path / "traces"), max_steps=15, max_tool_calls=15)
+    if sys.platform == "win32":
+        # Windows Popen cannot run extensionless bash scripts; log argv passed through popen_validated_subprocess
+        from unittest.mock import MagicMock
+        win_cli = fake_bin_dir / "keenable.exe"
+        win_cli.write_bytes(b"")
+        agent.keenable_fetch.cli_path = str(win_cli)
+
+        def fake_popen(cmd, **kwargs):
+            with open(log_file, "a", encoding="utf-8") as lf:
+                lf.write(" ".join(cmd) + "\n")
+            proc = MagicMock()
+            proc.pid = 99999
+            proc.returncode = 0
+            proc.communicate.return_value = ("# Ok\n", "")
+            return proc
+
+        with patch.object(agent.llm, "decide_step", side_effect=fake_decide):
+            with patch("src.tools.search_tools.popen_validated_subprocess", side_effect=fake_popen):
+                res = agent.triage_file(str(issue))
+    else:
+        with patch.object(agent.llm, "decide_step", side_effect=fake_decide):
+            res = agent.triage_file(str(issue))
+
+    # Blocked calls must record BLOCKED events without quarantining the run
+    assert res.status == TriageStatus.COMPLETED
+    with open(res.audit_trace_file, "r", encoding="utf-8") as f:
+        events = [json.loads(line) for line in f if line.strip()]
+    blocked = [e for e in events if e.get("action_type") == "BLOCKED"]
+    assert len(blocked) == len(bad_urls)
+
+    # Verify fake CLI log contains ONLY the legitimate https://docs.keenable.ai/x invocation
+    invoked_lines = log_file.read_text(encoding="utf-8").splitlines()
+    assert len(invoked_lines) == 1
+    assert invoked_lines[0].endswith("fetch -- https://docs.keenable.ai/x")
+    fetched_arg = invoked_lines[0].split(" -- ", 1)[1]
+    assert fetched_arg == "https://docs.keenable.ai/x"
+    assert fetched_arg not in bad_urls

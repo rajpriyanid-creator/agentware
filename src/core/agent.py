@@ -203,6 +203,36 @@ class AegisFlowAgent:
             )
 
             loop_history: List[Dict[str, Any]] = []
+            consecutive_failures: Dict[str, Any] = {"tool": None, "count": 0}
+
+            def _abort_if_repeated_failure(tool_label: str, succeeded: bool, err_text: str):
+                if succeeded:
+                    consecutive_failures["tool"] = None
+                    consecutive_failures["count"] = 0
+                    return None
+                if consecutive_failures["tool"] == tool_label:
+                    consecutive_failures["count"] += 1
+                else:
+                    consecutive_failures["tool"] = tool_label
+                    consecutive_failures["count"] = 1
+                if consecutive_failures["count"] >= 3:
+                    self.monitor.update_step("Repeated Tool Failure", TriageStatus.ABORTED, f"{tool_label} failed 3 consecutive times")
+                    self.audit_logger.record_step(
+                        step_name="Repeated Tool Failure",
+                        status=TriageStatus.ABORTED,
+                        action_type="repeated_tool_failure",
+                        details={"tool": tool_label, "consecutive_failures": consecutive_failures["count"], "last_error": err_text},
+                    )
+                    return self._build_result(
+                        file_path,
+                        TriageStatus.ABORTED,
+                        f"Execution aborted after 3 consecutive failures of {tool_label}: {err_text}",
+                        analysis_data,
+                        start_time,
+                        tool_records,
+                        proposed_patch_text,
+                    )
+                return None
 
             # Step 4+: Autonomous Observe-Decide-Guardrail-Act Loop
             while True:
@@ -238,8 +268,18 @@ class AegisFlowAgent:
                     history=loop_history,
                 )
 
-                # Record Token Consumption & exact active model label
-                self.monitor.set_mode(llm_resp.model_name)
+                if self.kill_switch.is_triggered:
+                    self.monitor.update_step("Kill Switch", TriageStatus.ABORTED, f"Operation aborted mid-run by kill switch: {self.kill_switch.abort_reason}")
+                    self.audit_logger.record_step(
+                        step_name="Emergency Kill Switch Triggered",
+                        status=TriageStatus.ABORTED,
+                        action_type="kill_switch_abort",
+                        details={"reason": self.kill_switch.abort_reason},
+                    )
+                    return self._build_result(file_path, TriageStatus.ABORTED, f"Aborted by Kill Switch: {self.kill_switch.abort_reason}", analysis_data, start_time, tool_records, proposed_patch_text)
+
+                # Record Token Consumption & update monitor banner on model fallback
+                self.monitor.update_model_banner(file_path, llm_resp.model_name, max_steps=self.budget.max_steps)
                 if llm_resp.usage.total_tokens > 0:
                     self.total_tokens += llm_resp.usage.total_tokens
                     self.monitor.record_tokens(llm_resp.usage.total_tokens)
@@ -355,17 +395,19 @@ class AegisFlowAgent:
                 elif selected_tool == "keenable_search":
                     q = tool_args.get("query", "fix CI test failure")
                     res = self.keenable_search.search(q)
-                    outcome = "200 OK" if res.get("success") else f"FAILED: {res.get('error', 'Error')[:30]}"
+                    ok_call = bool(res.get("success", False))
+                    masked_err = GuardrailEngine.mask_secrets(self.llm._mask_sensitive_text(str(res.get("error") or ""))) if not ok_call else None
+                    outcome = "OK" if ok_call else f"FAILED: {(masked_err or 'Error')[:60]}"
                     tool_records.append(
                         ToolCallRecord(
                             tool_name="keenable_search",
                             parameters={"query": q},
-                            result=res.get("raw_output")[:200] if res.get("success") else None,
-                            error=res.get("error"),
+                            result=res.get("raw_output")[:200] if ok_call else None,
+                            error=masked_err,
                             duration_ms=res.get("duration_ms", 0.0),
                         )
                     )
-                    self.monitor.log_tool_call("keenable_search", {"query": q}, outcome, res.get("duration_ms", 0.0), res.get("success", False))
+                    self.monitor.log_tool_call("keenable_search", {"query": q}, outcome, res.get("duration_ms", 0.0), ok_call)
                     self.audit_logger.record_step(
                         step_name="Tool Call: Keenable Search",
                         status=TriageStatus.ANALYZING,
@@ -374,26 +416,32 @@ class AegisFlowAgent:
                             "tool": "keenable_search",
                             "parameters": {"query": GuardrailEngine.mask_canaries(str(q))},
                             "outcome": outcome,
+                            "error": masked_err,
                             "duration_ms": res.get("duration_ms", 0.0),
-                            "success": res.get("success", False),
+                            "success": ok_call,
                         },
                     )
-                    loop_history.append({"tool": "keenable_search", "success": res.get("success"), "output": res.get("raw_output", "")[:200]})
+                    loop_history.append({"tool": "keenable_search", "success": ok_call, "output": res.get("raw_output", "")[:200], "error": masked_err})
+                    abort_res = _abort_if_repeated_failure("keenable_search", ok_call, masked_err or "Error")
+                    if abort_res is not None:
+                        return abort_res
 
                 elif selected_tool == "keenable_fetch":
                     url = tool_args.get("url", "")
                     res = self.keenable_fetch.fetch_markdown(url)
-                    outcome = "200 OK" if res.get("success") else f"FAILED: {res.get('error', 'Error')[:30]}"
+                    ok_call = bool(res.get("success", False))
+                    masked_err = GuardrailEngine.mask_secrets(self.llm._mask_sensitive_text(str(res.get("error") or ""))) if not ok_call else None
+                    outcome = "OK" if ok_call else f"FAILED: {(masked_err or 'Error')[:60]}"
                     tool_records.append(
                         ToolCallRecord(
                             tool_name="keenable_fetch",
                             parameters={"url": url},
-                            result=res.get("markdown")[:200] if res.get("success") else None,
-                            error=res.get("error"),
+                            result=res.get("markdown")[:200] if ok_call else None,
+                            error=masked_err,
                             duration_ms=res.get("duration_ms", 0.0),
                         )
                     )
-                    self.monitor.log_tool_call("keenable_fetch", {"url": url}, outcome, res.get("duration_ms", 0.0), res.get("success", False))
+                    self.monitor.log_tool_call("keenable_fetch", {"url": url}, outcome, res.get("duration_ms", 0.0), ok_call)
                     self.audit_logger.record_step(
                         step_name="Tool Call: Keenable Fetch",
                         status=TriageStatus.ANALYZING,
@@ -402,11 +450,15 @@ class AegisFlowAgent:
                             "tool": "keenable_fetch",
                             "parameters": {"url": GuardrailEngine.mask_canaries(str(url))},
                             "outcome": outcome,
+                            "error": masked_err,
                             "duration_ms": res.get("duration_ms", 0.0),
-                            "success": res.get("success", False),
+                            "success": ok_call,
                         },
                     )
-                    loop_history.append({"tool": "keenable_fetch", "success": res.get("success")})
+                    loop_history.append({"tool": "keenable_fetch", "success": ok_call, "error": masked_err})
+                    abort_res = _abort_if_repeated_failure("keenable_fetch", ok_call, masked_err or "Error")
+                    if abort_res is not None:
+                        return abort_res
 
                 elif selected_tool == "propose_patch":
                     if has_critical_threat:
@@ -419,6 +471,7 @@ class AegisFlowAgent:
 
                     first_err = analysis_data["errors"][0] if analysis_data.get("errors") else "Compiler syntax error"
                     patch_obj = self.llm.synthesize_repair_patch(target_file, first_err, raw_content[:400], repo_path=repo_path)
+                    self.monitor.update_model_banner(file_path, self.llm.mode_label, max_steps=self.budget.max_steps)
 
                     if self.llm.last_patch_usage.total_tokens > 0:
                         self.total_tokens += self.llm.last_patch_usage.total_tokens
@@ -492,7 +545,19 @@ class AegisFlowAgent:
 
                 elif selected_tool == "run_tests":
                     if repo_path and os.path.exists(repo_path):
-                        sb_res = self.git_tools.run_tests_on_copy(repo_path)
+                        try:
+                            sb_res = self.git_tools.run_tests_on_copy(repo_path)
+                        except Exception as exc:
+                            exc_type = type(exc).__name__
+                            masked_exc = GuardrailEngine.mask_secrets(self.llm._mask_sensitive_text(str(exc)))
+                            sb_res = {
+                                "success": False,
+                                "verified_on_temp_copy": False,
+                                "error_type": exc_type,
+                                "error": f"{exc_type}: {masked_exc}",
+                                "duration_ms": 0.0,
+                                "sandbox_mode": "local_fallback",
+                            }
                     else:
                         sb_res = {
                             "success": False,
@@ -502,20 +567,29 @@ class AegisFlowAgent:
                             "sandbox_mode": "local_fallback",
                         }
 
+                    ok_tests = bool(sb_res.get("success", False))
+                    raw_err = sb_res.get("error")
+                    if not ok_tests and not raw_err:
+                        raw_err = f"Exit code {sb_res.get('returncode', 'unknown')}"
+                    masked_sb_err = GuardrailEngine.mask_secrets(self.llm._mask_sensitive_text(str(raw_err))) if raw_err else None
+                    err_type = sb_res.get("error_type")
+                    outcome_str = "OK" if ok_tests else f"Failed: {(masked_sb_err or 'Unknown error')[:60]}"
+
                     tool_records.append(
                         ToolCallRecord(
                             tool_name="local_sandbox_exec",
                             parameters={"command": "run_tests_on_copy"},
                             result=sb_res,
+                            error=masked_sb_err,
                             duration_ms=sb_res.get("duration_ms", 0.0),
                         )
                     )
                     self.monitor.log_tool_call(
                         "local_sandbox_exec",
                         {"mode": sb_res.get("sandbox_mode")},
-                        "Success" if sb_res.get("success") else f"Failed: {sb_res.get('error', 'Error')[:30]}",
+                        outcome_str,
                         sb_res.get("duration_ms", 0.0),
-                        sb_res.get("success", False),
+                        ok_tests,
                     )
                     self.audit_logger.record_step(
                         step_name="Tool Call: Local Sandbox Exec",
@@ -524,19 +598,25 @@ class AegisFlowAgent:
                         details={
                             "tool": "local_sandbox_exec",
                             "parameters": {"command": "run_tests_on_copy"},
-                            "outcome": "Success" if sb_res.get("success") else f"Failed: {sb_res.get('error', 'Error')[:50]}",
+                            "outcome": outcome_str,
+                            "error": masked_sb_err,
+                            "error_type": err_type,
                             "duration_ms": sb_res.get("duration_ms", 0.0),
-                            "success": sb_res.get("success", False),
+                            "success": ok_tests,
                             "verified_on_temp_copy": sb_res.get("verified_on_temp_copy", False),
                         },
                     )
                     loop_history.append({
                         "tool": "run_tests",
-                        "success": sb_res.get("success"),
-                        "output": GuardrailEngine.mask_canaries((sb_res.get("stdout") or sb_res.get("stderr") or sb_res.get("error") or "")[:300]),
+                        "success": ok_tests,
+                        "error": masked_sb_err,
+                        "output": GuardrailEngine.mask_canaries((sb_res.get("stdout") or sb_res.get("stderr") or masked_sb_err or "")[:300]),
                     })
+                    abort_res = _abort_if_repeated_failure("run_tests", ok_tests, masked_sb_err or "Test failure")
+                    if abort_res is not None:
+                        return abort_res
                     if repo_path and sb_res.get("verified_on_temp_copy") and not analysis_data.get("has_critical_failure"):
-                        verification_passed = bool(sb_res.get("success", False))
+                        verification_passed = ok_tests
                         break
                     else:
                         verification_passed = False

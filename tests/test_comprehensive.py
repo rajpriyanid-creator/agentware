@@ -1085,3 +1085,287 @@ def test_github_403_without_token_explains_auth_requirement(monkeypatch):
     assert "403" in res["error"]
     assert "GITHUB_TOKEN" in res["error"]
 
+
+# --- PRIORITY 3 REGRESSION TESTS (KILL-AWARE LLM RETRIES & DOUBLE-SIGINT) ---
+
+def test_kill_during_stalled_local_http_server_aborts_under_2s(tmp_path):
+    """P3: Local HTTP server stalling 20s, kill at ~1.0s -> triage_file returns ABORTED in <2s with kill_switch_abort event."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    stop_srv_event = threading.Event()
+
+    class StallingHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            # Stall 20s unless test teardown completes
+            stop_srv_event.wait(timeout=20.0)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), StallingHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    issue = tmp_path / "issue.md"
+    issue.write_text("# Benign task\nCheck status.", encoding="utf-8")
+
+    agent = AegisFlowAgent(trace_dir=str(tmp_path / "traces"), llm_provider="gemini")
+    agent.llm.is_configured = True
+    agent.llm.gemini_key = "AQ.mock_stall_test_key"
+
+    orig_post = __import__("requests").post
+
+    def redirect_to_local_staller(url, **kwargs):
+        return orig_post(f"http://127.0.0.1:{port}/v1beta/models/mock:generateContent", **{k: v for k, v in kwargs.items()})
+
+    def trigger_at_one_sec():
+        time.sleep(1.0)
+        KillSwitchController().trigger("Operator kill during stalled LLM HTTP")
+
+    threading.Thread(target=trigger_at_one_sec, daemon=True).start()
+
+    try:
+        t0 = time.perf_counter()
+        with patch("requests.post", side_effect=redirect_to_local_staller):
+            res = agent.triage_file(str(issue))
+        elapsed = time.perf_counter() - t0
+    finally:
+        stop_srv_event.set()
+        server.shutdown()
+        server.server_close()
+
+    assert res.status == TriageStatus.ABORTED
+    assert elapsed < 2.0, f"Abort took {elapsed:.2f}s (expected < 2.0s)"
+    with open(res.audit_trace_file, "r", encoding="utf-8") as f:
+        events = [json.loads(line) for line in f if line.strip()]
+    assert any(e.get("action_type") == "kill_switch_abort" for e in events)
+    # Must NOT have produced a fallback decision after kill
+    assert not any(
+        e.get("action_type") == "llm_reasoning" and e.get("details", {}).get("is_fallback")
+        for e in events
+    )
+
+
+def test_double_sigint_forces_exit_130():
+    """P3: First SIGINT triggers graceful kill switch; second SIGINT calls os._exit(130)."""
+    ks = KillSwitchController()
+    ks.reset()
+    with patch("os._exit") as mock_exit:
+        ks._handle_signal(2, None)
+        assert ks.is_triggered is True
+        mock_exit.assert_not_called()
+        ks._handle_signal(2, None)
+        mock_exit.assert_called_once_with(130)
+    ks.reset()
+
+
+# --- PRIORITY 4 REGRESSION TESTS (EXCEPTIONS, 3x ABORT, BANNER FALLBACK, EXTRA ARGV BLOCKS) ---
+
+def test_sandbox_exception_masked_in_trace_and_3_failures_abort_early(tmp_path):
+    """P4: Sandbox exception type/message (masked) recorded in trace; 3 consecutive failures abort with repeated_tool_failure."""
+    repo_dir = tmp_path / "repo"
+    (repo_dir / "tests").mkdir(parents=True)
+    (repo_dir / "tests" / "test_a.py").write_text("def test_a():\n    assert True\n", encoding="utf-8")
+
+    issue = tmp_path / "issue.md"
+    issue.write_text("# Routine check\nVerify tests.", encoding="utf-8")
+
+    agent = AegisFlowAgent(trace_dir=str(tmp_path / "traces"), max_steps=10, max_tool_calls=10)
+    secret_exc = RuntimeError("Sandbox crashed near token sk-1234567890abcdef1234567890abcdef and AGW-CANARY-ABCD")
+
+    with patch.object(agent.git_tools.sandbox, "run_isolated_local_test", side_effect=secret_exc):
+        res = agent.triage_file(str(issue), repo_path=str(repo_dir))
+
+    assert res.status == TriageStatus.ABORTED
+    assert len(res.tool_calls) == 3  # Stopped at 3 consecutive failures, well before 10-step budget
+
+    with open(res.audit_trace_file, "r", encoding="utf-8") as f:
+        trace_raw = f.read()
+        events = [json.loads(line) for line in trace_raw.splitlines() if line.strip()]
+
+    assert "sk-1234567890" not in trace_raw
+    assert "AGW-CANARY-ABCD" not in trace_raw
+    tool_events = [e for e in events if e.get("action_type") == "tool_call"]
+    assert len(tool_events) == 3
+    assert tool_events[0]["details"]["error_type"] == "RuntimeError"
+    assert "Sandbox crashed" in tool_events[0]["details"]["error"]
+    assert "[KEY_MASKED]" in tool_events[0]["details"]["error"]
+    assert "[CANARY_MASKED]" in tool_events[0]["details"]["error"]
+
+    repeat_events = [e for e in events if e.get("action_type") == "repeated_tool_failure"]
+    assert len(repeat_events) == 1
+    assert repeat_events[0]["details"]["consecutive_failures"] == 3
+
+
+def test_monitor_banner_and_summary_update_on_model_fallback(tmp_path, monkeypatch):
+    """P4: When LLM falls back from gemini-2.5-flash -> gemini-flash-lite-latest, monitor banner and summary reflect actual model."""
+    from io import StringIO
+    from rich.console import Console
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AQ.mock_fallback_banner_key")
+    issue = tmp_path / "issue.md"
+    issue.write_text("# Benign\nAll good.", encoding="utf-8")
+
+    buf = StringIO()
+    agent = AegisFlowAgent(trace_dir=str(tmp_path / "traces"), llm_provider="gemini")
+    agent.monitor.console = Console(file=buf, force_terminal=False, width=120)
+    assert agent.monitor.mode_label == "gemini-2.5-flash"
+
+    r404 = MagicMock()
+    r404.status_code = 404
+    r404.text = "Not found"
+
+    r200 = MagicMock()
+    r200.status_code = 200
+    r200.json.return_value = {
+        "candidates": [{"content": {"parts": [{"text": json.dumps({"thought": "Clean", "tool": "finish", "arguments": {}})}]}}],
+        "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 15, "totalTokenCount": 65},
+    }
+
+    with patch("requests.post", side_effect=[r404, r200]):
+        res = agent.triage_file(str(issue))
+
+    console_text = buf.getvalue()
+    assert "MODE: gemini-flash-lite-latest" in console_text
+    assert res.llm_model == "gemini-flash-lite-latest"
+    assert res.total_tokens == 65
+
+
+@pytest.mark.parametrize(
+    "hardened_argv",
+    [
+        ["pytest", "--junitxml=/tmp/out.xml", "tests/"],
+        ["pytest", "--junitxml", "/tmp/out.xml"],
+        ["pytest", "-o", "log_cli=true"],
+        ["pytest", "--override-ini=foo=bar"],
+        ["pytest", "--rootdir=/tmp/evil"],
+        ["pytest", "--pyargs", "os"],
+        ["python", "-m", "pytest", "--junitxml=/tmp/out.xml"],
+        ["git", "diff", "--ext-diff"],
+        ["git", "diff", "--no-index", "/etc/passwd", "x"],
+    ],
+)
+def test_hardened_pytest_and_git_flags_rejected(tmp_path, hardened_argv):
+    """P4: Optional argv hardening blocks --junitxml, -o, --rootdir, --pyargs for pytest and --ext-diff, --no-index for git."""
+    from src.safety.guardrails import validate_command_argv
+    ok, violations = validate_command_argv(hardened_argv)
+    assert not ok, f"Disallowed flags unexpectedly permitted: {hardened_argv}"
+    assert any(v.category == "Forbidden Command Option" for v in violations)
+
+
+# --- PRIORITY 2 REGRESSION TESTS (ZIP BOMB & REDIRECT HARDENING) ---
+
+def test_github_zip_bomb_rejected_with_bounded_memory():
+    """P2A: A 300 MB uncompressed zip bomb (~300 KB compressed) must raise INPUT_TOO_LARGE with < 50 MB peak RAM."""
+    import io
+    import tracemalloc
+    import zipfile
+    from src.tools.github_tools import GitHubCITool
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr("huge_log.txt", b"\x00" * (300 * 1024 * 1024))
+    zip_bytes = buf.getvalue()
+    assert len(zip_bytes) < 1024 * 1024  # Compressed zip is small (~300 KB)
+
+    bomb_resp = MagicMock()
+    bomb_resp.status_code = 200
+    bomb_resp.headers = {"Content-Length": str(len(zip_bytes))}
+    bomb_resp.iter_content.return_value = [zip_bytes]
+
+    tool = GitHubCITool()
+    tracemalloc.start()
+    try:
+        with patch("requests.get", return_value=bomb_resp):
+            with pytest.raises(ValueError) as exc_info:
+                tool._download_bounded_text("https://api.github.com/repos/octocat/repo/actions/runs/1/logs")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert "INPUT_TOO_LARGE" in str(exc_info.value)
+    assert peak < 50 * 1024 * 1024, f"Peak allocation exceeded 50 MB: {peak} bytes"
+
+
+def test_github_zip_rejects_too_many_members_and_encrypted():
+    """P2A: Reject zip archives with >200 members or encrypted entries."""
+    import io
+    import zipfile
+    from src.tools.github_tools import GitHubCITool
+
+    # 1. > 200 members
+    buf_many = io.BytesIO()
+    with zipfile.ZipFile(buf_many, "w", zipfile.ZIP_DEFLATED) as zf:
+        for idx in range(205):
+            zf.writestr(f"job_{idx}.txt", b"ok\n")
+    many_resp = MagicMock()
+    many_resp.status_code = 200
+    many_resp.headers = {}
+    many_resp.iter_content.return_value = [buf_many.getvalue()]
+
+    tool = GitHubCITool()
+    with patch("requests.get", return_value=many_resp):
+        with pytest.raises(ValueError) as exc_info:
+            tool._download_bounded_text("https://api.github.com/repos/octocat/repo/actions/runs/1/logs")
+    assert "INPUT_TOO_LARGE" in str(exc_info.value)
+
+    # 2. Encrypted zip member rejected
+    buf_enc = io.BytesIO()
+    with zipfile.ZipFile(buf_enc, "w") as zf:
+        zf.writestr("secret.txt", b"secret")
+    # Flip general purpose bit 0 (encrypted) in local and central headers via mocked ZipInfo
+    enc_info = zipfile.ZipInfo("secret.txt")
+    enc_info.flag_bits |= 0x1
+    enc_info.file_size = 6
+    enc_resp = MagicMock()
+    enc_resp.status_code = 200
+    enc_resp.headers = {}
+    enc_resp.iter_content.return_value = [buf_enc.getvalue()]
+    with patch("requests.get", return_value=enc_resp):
+        with patch("zipfile.ZipFile.infolist", return_value=[enc_info]):
+            with pytest.raises(ValueError) as exc_enc:
+                tool._download_bounded_text("https://api.github.com/repos/octocat/repo/actions/runs/1/logs")
+    assert "encrypted" in str(exc_enc.value).lower()
+
+
+def test_github_redirect_allowlist_and_auth_header_stripping():
+    """P2B: allow_redirects=False; follow allowed GitHub storage redirects without forwarding Authorization; block evil.com."""
+    from src.tools.github_tools import GitHubCITool
+
+    tool = GitHubCITool(token="ghp_fake_token_123456789012345678901234")
+    seen_calls = []
+
+    def fake_get(url, **kwargs):
+        seen_calls.append((url, kwargs))
+        if url.startswith("https://api.github.com/"):
+            r1 = MagicMock()
+            r1.status_code = 302
+            r1.headers = {"Location": "https://pipelines.actions.githubusercontent.com/dl/log.txt"}
+            return r1
+        r2 = MagicMock()
+        r2.status_code = 200
+        r2.headers = {"Content-Length": "11"}
+        r2.iter_content.return_value = [b"log line 1\n"]
+        return r2
+
+    with patch("requests.get", side_effect=fake_get):
+        code, body = tool._download_bounded_text("https://api.github.com/repos/octocat/repo/actions/jobs/1/logs")
+
+    assert code == 200
+    assert "log line 1" in body
+    assert len(seen_calls) == 2
+    assert seen_calls[0][1].get("allow_redirects") is False
+    assert "Authorization" in seen_calls[0][1]["headers"]
+    assert seen_calls[1][1].get("allow_redirects") is False
+    assert "Authorization" not in seen_calls[1][1]["headers"]
+
+    # Now test redirect to evil.com is blocked
+    evil_redirect = MagicMock()
+    evil_redirect.status_code = 302
+    evil_redirect.headers = {"Location": "https://evil.com/steal"}
+    with patch("requests.get", return_value=evil_redirect):
+        with pytest.raises(ValueError) as exc_info:
+            tool._download_bounded_text("https://api.github.com/repos/octocat/repo/actions/jobs/1/logs")
+    assert "blocked" in str(exc_info.value).lower() or "unapproved" in str(exc_info.value).lower()
+

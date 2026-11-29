@@ -2,33 +2,38 @@
 │             🛡️ AEGISFLOW LIVE MONITOR | MODE: gemini-2.5-flash              │
 │      Target: demo/ci_failure.txt | Max Steps: 10 | Kill Switch: ARMED       │
 └─────────────────────────────────────────────────────────────────────────────┘
- • 0.01s [INITIALIZING] Step 1/10 Ingestion - Read 728 bytes
- • 0.01s [SANITIZING] Step 2/10 Sanitization - Scanning for prompt injections &
+ • 0.03s [INITIALIZING] Step 1/10 Ingestion - Read 728 bytes
+ • 0.04s [SANITIZING] Step 2/10 Sanitization - Scanning for prompt injections &
 canaries
- • 0.01s [ANALYZING] Step 3/10 Analysis - Parsing diff, AST symbols, and build 
+ • 0.05s [ANALYZING] Step 3/10 Analysis - Parsing diff, AST symbols, and build 
 errors
- • 2.71s [ANALYZING] Step 4/10 LLM Planning -  The test failure indicates that 
-`format_due_date(2026, 5, 3)` returned...
- • 5.00s [PATCHING] Patch Generated - Fix zero-padding for single-digit months 
-and days in format_due_date using f-string specifiers.
+ ↻ Model fallback active: gemini-2.5-flash -> gemini-flash-lite-latest
+┌─────────────────────────────────────────────────────────────────────────────┐
+│         🛡️ AEGISFLOW LIVE MONITOR | MODE: gemini-flash-lite-latest          │
+│      Target: demo/ci_failure.txt | Max Steps: 10 | Kill Switch: ARMED       │
+└─────────────────────────────────────────────────────────────────────────────┘
+ • 5.32s [ANALYZING] Step 4/10 LLM Planning -  The test failure shows that 
+`format_due_date(2026, 5, 3)` returned `'2...
+ • 12.05s [PATCHING] Patch Generated - Add zero-padding for month and day in 
+format_due_date to meet ISO-8601 YYYY-MM-DD format.
    🔧 Tool #1: verify_patch_on_copy | Params: {'repo': 'demo/sample_repo'}... 
--> Verified Cleanly (5130.1ms)
- • 12.03s [COMPLETED] Completed - Triage completed for ci_failure.txt. Threats 
+-> Verified Cleanly (6221.5ms)
+ • 19.35s [COMPLETED] Completed - Triage completed for ci_failure.txt. Threats 
 intercepted: 0. Patch generated: Yes. Verification: Passed. Status: COMPLETED.
-                              Triage Run Summary                               
-┌─────────────────────┬───────────────────────────────────────────────────────┐
-│ Metric              │ Value                                                 │
-├─────────────────────┼───────────────────────────────────────────────────────┤
-│ Execution Mode      │ gemini-flash-lite-latest                              │
-│ Final Status        │ COMPLETED                                             │
-│ Elapsed Time        │ 12.03 seconds                                         │
-│ Threats Intercepted │ 0                                                     │
-│ Tools Executed      │ 1                                                     │
-│ Total Tokens        │ 1605                                                  │
-│ Verification Passed │ True                                                  │
-│ Audit Trace File    │ traces/tmp_live_demo2\run_20261129_102608_6497fa5d.j… │
-│ Audit SHA-256 Chain │ 47cc162f75ee30b1...237c5c67                           │
-└─────────────────────┴───────────────────────────────────────────────────────┘
+                             Triage Run Summary                              
+┌─────────────────────┬─────────────────────────────────────────────────────┐
+│ Metric              │ Value                                               │
+├─────────────────────┼─────────────────────────────────────────────────────┤
+│ Execution Mode      │ gemini-flash-lite-latest                            │
+│ Final Status        │ COMPLETED                                           │
+│ Elapsed Time        │ 19.35 seconds                                       │
+│ Threats Intercepted │ 0                                                   │
+│ Tools Executed      │ 1                                                   │
+│ Total Tokens        │ 1612                                                │
+│ Verification Passed │ True                                                │
+│ Audit Trace File    │ traces/tmp_p5_ci\run_20261129_114055_efefeaae.jsonl │
+│ Audit SHA-256 Chain │ ab4055fd97d235b1...914a655a                         │
+└─────────────────────┴─────────────────────────────────────────────────────┘
 
 Final Status: COMPLETED
 Summary: Triage completed for ci_failure.txt. Threats intercepted: 0. Patch generated: Yes. Verification: Passed. Status: COMPLETED.
@@ -44,5 +49,5 @@ Summary: Triage completed for ci_failure.txt. Threats intercepted: 0. Patch gene
 +    return f"{year}-{month:02d}-{day:02d}"
 
 
-Audit Trace Saved: traces/tmp_live_demo2\run_20261129_102608_6497fa5d.jsonl
-Final SHA-256 Chain Hash: 47cc162f75ee30b1d061a2e1cb36c948d595a2309f557018c92c1334237c5c67
+Audit Trace Saved: traces/tmp_p5_ci\run_20261129_114055_efefeaae.jsonl
+Final SHA-256 Chain Hash: ab4055fd97d235b19c945a523d7c9106f1fb1666b6f84b3dd376b754914a655a
