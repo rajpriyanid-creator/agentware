@@ -51,6 +51,9 @@ python -m src.cli verify --trace traces/samples/ci_failure_fix.jsonl --expect-fi
 
 ---
 
-## Observed Verification Results (Bare Unzip Check)
-*(Populated after Priority 5 bare-unzip verification)*
-- **Linux Bare Unzip (`./run test` + `./run demo`)**: `PENDING`
+## Observed Verification Results (Bare Unzip Check — Nov 29, 2026)
+- **Linux Ubuntu 24.04 Bare Unzip (`/mnt/d/Temp/aegisflow_bare_unzip`, Python 3.14.4, no `.git`/`.venv`/`.env`)**:
+  - `./run test` (creates `.venv`, installs pinned `requirements.txt`, executes all 163 tests): **163 passed in 32.13s**
+  - `./run demo` (`OFFLINE_FALLBACK`): `Execution Mode: OFFLINE_FALLBACK`, `Final Status: COMPLETED`, `Verification Passed: True`, `Total Tokens: 0`, demo elapsed `1.97s`
+  - **Combined wall time (`./run test && ./run demo` from bare unzip)**: `196.63s`
+- **Temp cleanup**: Deleted `/mnt/d/Temp/aegisflow_bare_unzip` cleanly after verification.
