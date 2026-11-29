@@ -22,7 +22,7 @@ out/
 traces/*.jsonl
 traces/trap_pack/
 !traces/samples/
-!traces/samples/*.jsonl
+!traces/samples/*
 traces/*.tmp
 *.log
 .aegis_kill

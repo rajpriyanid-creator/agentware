@@ -2,14 +2,17 @@
 # AegisFlow Single Entrypoint for Linux / macOS
 set -euo pipefail
 
-# Auto-create .venv if missing
+# Auto-create .venv if missing or incomplete
 if [ ! -d ".venv" ]; then
     echo "Creating virtual environment in .venv..."
     python3 -m venv .venv
-    source .venv/bin/activate
-    pip install -r requirements.txt
+    . .venv/bin/activate
+    pip install -q -r requirements.txt
 else
-    source .venv/bin/activate 2>/dev/null || true
+    . .venv/bin/activate 2>/dev/null || true
+    if ! python -c "import rich, pydantic, requests, pytest, bs4, dotenv" 2>/dev/null; then
+        pip install -q -r requirements.txt
+    fi
 fi
 
 MODE="${1:-demo}"
