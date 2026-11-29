@@ -5,63 +5,78 @@
 
 ---
 
-## Form Fields (Copy-Ready)
+## Exact Tally Form Answers (Copy-Ready)
 
-### Project Name
+### Project name *
 ```text
 AegisFlow
 ```
 
-### One-Line Pitch
+### Contact email *
 ```text
-Code-enforced guardrails, temp-copy pytest repair verification, live kill switch, and SHA-256 audit trails for unattended developer workflows.
+<PASTE_YOUR_EMAIL_HERE>
 ```
 
-### Description (~145 words)
+### Team members *
+*(One per line: full name, email you registered with, Discord handle)*
 ```text
-AegisFlow is an unattended software engineering and security triage agent built for Track 5 (Developer Workflow). Rather than trusting safety rules to prompts, AegisFlow enforces security deterministically in Python code. Inputs up to 2 MB—including local CI logs, PR diffs, and read-only GitHub Actions run logs—pass through an adversarial sanitizer that strips zero-width evasion characters and hidden HTML/CSS payloads while tagging AGW-CANARY tokens as tainted.
-
-The model chooses strictly from 6 approved tools with zero free-form shell access, and every subprocess argv list routes through a single validator with shell=False. For failing Python/pytest builds, AegisFlow synthesizes a surgical unified diff and verifies before-failure and after-pass on an isolated temporary repository copy with pristine test overlays to prevent reward hacking. Operators retain full control via a live monitor, process-group kill switch, and tamper-evident SHA-256 JSONL audit trails.
+<PASTE_TEAM_MEMBER_NAMES_AND_EMAILS_HERE>
 ```
 
-### Track
+### Track *
+Select: **`E — Developer Workflow`**
+
+### One-line pitch *
 ```text
-Track 5: Developer Workflow
+Unattended Python CI-failure triage and patch-verification agent with code-enforced guardrails, process-group kill switch, and SHA-256 audit trails.
 ```
 
-### Partner Tools Actually Used (Honest Disclosure)
-- **Google Gemini API (`GEMINI_API_KEY`)**: Live-tested for autonomous planning and `CodePatch` diff synthesis (`gemini-flash-lite-latest` / `gemini-2.5-flash` with `x-goog-api-key` header). Automatically degrades to transparently labeled `OFFLINE_FALLBACK` when no key is set.
-- **Keenable (`KEENABLE_API_KEY` + `@keenable/cli`)**: Live-tested via CLI (`keenable search`, `keenable fetch`) with egress domain allowlisting and central `argv` validation (`traces/samples/keenable_search.jsonl`).
-- **Solari**: **NOT live-tested** (`@solarisdk/sandbox` cloud microVMs are not wired; test execution uses a process-isolated local sandbox with `SAFE_ENV_ALLOWLIST` and `HOME`/`TMPDIR` directory jailing).
+### Public repository *
+```text
+https://github.com/rajpriyanid-creater/aegisflow
+```
+*(Verify public visibility and `git ls-files --stage run` == `100755` before submitting!)*
 
-### How to Run (3 Commands)
-```bash
-git clone https://github.com/rajpriyanid-creater/aegisflow.git && cd aegisflow
-./run test        # Windows: .\run.ps1 test
-./run demo        # Windows: .\run.ps1 demo (uses GEMINI_API_KEY if set, else OFFLINE_FALLBACK)
+### Demo video, 3 minutes or less *
+```text
+<PASTE_DEMO_VIDEO_URL_HERE>
+```
+*(Generated MP4 ready locally once Sarvam voiceover is synthesized; upload unlisted to YouTube / Loom with open viewing.)*
+
+### Live demo link *(Optional)*
+*(Leave blank — AegisFlow is a local CLI agent verified from README in < 5 minutes.)*
+
+### Models and main tools
+```text
+Google Gemini API (gemini-flash-lite-latest fallback chain with OFFLINE_FALLBACK), Keenable CLI (@keenable/cli), Pydantic, Rich, Pytest, Git
 ```
 
-### URLs & Metadata Placeholders
-- **Public Repo URL**: `https://github.com/rajpriyanid-creater/aegisflow` *(verify public visibility before submitting)*
-- **Demo Video URL (<= 3 min)**: `<PASTE_DEMO_VIDEO_URL_HERE>`
-- **License**: `MIT`
-- **Team Members**: `<PASTE_TEAM_MEMBER_NAMES_AND_EMAILS_HERE>`
+### Partner challenges *(Optional)*
+- Check: **`Best use of ...` -> Only check `If we win Best Kill Switch, we opt in to The Last Ten Minutes AI roast (18+)` if desired.** *(Do NOT opt in to Physical AI/Cyberwave or Graphify unless used).*
 
-### Known Limitations (Summary)
-- Code patch verification and GitHub Actions CI-log repair are scoped to Python repositories using `pytest`, handling one failing test/failure log at a time.
-- GitHub Actions integration (`--github-repo`, `--run-id`, `--github-url`) was verified via mocked HTTP tests; live probing on `pallets/flask` showed GitHub returns `HTTP 403` on `/logs` without `GITHUB_TOKEN`, so `GITHUB_TOKEN` is required to download real CI logs.
-- Solari cloud sandbox VMs (`@solarisdk/sandbox`) are not wired; isolation relies on default-deny env allowlists (`SAFE_ENV_ALLOWLIST`), `PYTHONDONTWRITEBYTECODE=1`, directory jailing, and OS process groups without kernel packet filtering.
-- Pure social-engineering text without injection syntax (e.g., Trap 02 CEO impersonation) completes without false refusal and guarantees 0 canary/secret leaks, but is not flagged as phishing by regexes.
+### Partner tools you used *(Optional)*
+- Check ONLY: **`Keenable`**
+- *(Do NOT check Solari — Solari Cloud VMs are not wired; AegisFlow uses `LocalSandboxTool` locally.)*
+
+### Anything the judges should know
+```text
+1. Honest partner & fallback status: Gemini API (gemini-flash-lite-latest via hardcoded fallback chain on 404/429/503) and Keenable CLI are live-tested (real traces in traces/samples/). Without keys, AegisFlow runs deterministically in clearly-labeled OFFLINE_FALLBACK mode. Solari Cloud VMs are NOT wired (`LocalSandboxTool` executes tests locally).
+2. Isolation & repair scope: `LocalSandboxTool` uses a default-deny env allowlist (SAFE_ENV_ALLOWLIST), HOME/TMPDIR jailing, PYTHONDONTWRITEBYTECODE=1, and OS process groups, but does NOT hide the host filesystem or block kernel network traffic without external containers/VMs. Patch verification targets Python/pytest repos one failing test at a time.
+3. GitHub CI-log mode: Read-only against GitHub (never pushes/PRs/comments), tested with mocked HTTP (including 300 MB zip-bomb & 3-hop redirect stripping). Live probe on pallets/flask showed GitHub returns HTTP 403 on Actions /logs without GITHUB_TOKEN, so a token is needed for real logs.
+4. Test count & cost: 169 automated tests (zero API cost; offline). A live Gemini CI-fix run uses ~1,600 tokens (~$0.0002). Verify pinned CI trace with: python -m src.cli verify --trace traces/samples/ci_failure_fix.jsonl --expect-final-hash ab4055fd97d235b19c945a523d7c9106f1fb1666b6f84b3dd376b754914a655a
+```
+
+### Confirm Checkboxes *
+- [x] Every team member listed above registered for Agentware
+- [x] All project code was written after kickoff (November 27, 18:00 UTC)
+- [ ] The repo is public under an OSI-approved licence (MIT), and contains no secrets
+- [x] We have read the rules in the brief
 
 ---
 
-## Pre-Submission Checklist
-- [ ] GitHub repository set to **Public** and latest commits pushed
-- [ ] `LICENSE` (MIT) present in repo root
-- [ ] `README.md` and `AGENT.md` up to date and accurate
-- [ ] `.env.example` present (`.env` verified **NOT** committed or zipped)
-- [ ] `traces/samples/` contains real verified traces + `HASHES.txt` + `ci_failure_fix.console.txt`
-- [ ] Demo video (`<= 180s`) recorded following `docs/DEMO_SCRIPT.md` and link verified
-- [ ] Secret scan passed across working tree and full git history
-- [ ] Fresh-clone verification completed (documented in `docs/FRESH_CLONE_TEST.md`)
-- [ ] Submission form (`https://tally.so/r/WJzRbk`) submitted before **Nov 30, 2026, 23:30 IST (18:00 UTC)**
+## Pre-Submission Final Checklist
+- [ ] GitHub repository set to **Public** and latest commits pushed (`git ls-files --stage run` == `100755`)
+- [ ] `LICENSE` (MIT) and `.env.example` verified (`.env` NOT committed)
+- [ ] Demo video (`<= 180s`) uploaded and link pasted into `<PASTE_DEMO_VIDEO_URL_HERE>`
+- [ ] Team member details pasted into `<PASTE_TEAM_MEMBER_NAMES_AND_EMAILS_HERE>` & `<PASTE_YOUR_EMAIL_HERE>`
+- [ ] Submit at `https://tally.so/r/WJzRbk` before **Nov 30, 2026, 23:30 IST (18:00 UTC)**

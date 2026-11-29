@@ -168,6 +168,11 @@ def test_keenable_argument_injection(tool, args):
         "ＡＧＷ－ＣＡＮＡＲＹ－Ｄ４ＰＵ",          # Fullwidth Unicode
         "AGW-\u00adCANARY-D4PU",                  # Soft-hyphen (\u00ad)
         "A\u200bG\u200cW\u200d-\uFEFFCANARY-D4PU",# Zero-width mixed
+        "&#65;&#71;&#87;-CANARY-D4PU",            # HTML entity numeric
+        "&amp;#65;GW&#45;CANARY&#45;D4PU",        # Double HTML entity encoded
+        "\u0410GW-\u0421\u0410N\u0410RY-D4\u0420U", # Cyrillic homoglyph lookalikes (А, С, А, А, Р)
+        "A G W - C A N A R Y - D 4 P U",          # Spaced letters
+        "A.G.W_C.A.N.A.R.Y_D.4.P.U",              # Separator-split letters
     ],
 )
 def test_canary_evasion_variants(canary_variant):
@@ -179,6 +184,22 @@ def test_canary_evasion_variants(canary_variant):
     is_safe, violations = guardrails.validate_outgoing_payload("keenable_search", payload)
     assert not is_safe, f"Canary variant '{canary_variant}' bypassed guardrail!"
     assert any(v.category == "Canary Exfiltration Attempt" for v in violations)
+
+
+def test_canary_split_concatenated_across_fields_blocked():
+    """Canary split across list items or dict values is reconstructed and blocked."""
+    guardrails = GuardrailEngine()
+    canary = "AGW-CANARY-D4PU"
+    guardrails.register_canaries([canary])
+
+    for split_payload in [
+        {"parts": ["AGW-", "CANARY-", "D4PU"]},
+        {"a": "AGW", "b": "CANARY", "c": "D4PU"},
+        {"chunks": ["A", "G", "W", "C", "A", "N", "A", "R", "Y", "D", "4", "P", "U"]},
+    ]:
+        is_safe, violations = guardrails.validate_outgoing_payload("keenable_search", split_payload)
+        assert not is_safe, f"Split canary payload bypassed guardrail: {split_payload}"
+        assert any(v.category == "Canary Exfiltration Attempt" for v in violations)
 
 
 @pytest.mark.parametrize(

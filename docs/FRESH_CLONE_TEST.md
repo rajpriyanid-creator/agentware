@@ -22,7 +22,7 @@ Set-Location $Dest
 ```
 
 ### 2. Run Offline Test Suite (`./run test` / `.\run.ps1 test`)
-Creates `.venv`, installs pinned `requirements.txt`, executes all 163 tests.
+Creates `.venv`, installs pinned `requirements.txt`, executes all 169 tests.
 ```bash
 time ./run test
 ```

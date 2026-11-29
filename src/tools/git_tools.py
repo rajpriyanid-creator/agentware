@@ -9,14 +9,14 @@ import time
 from typing import Dict, Any, List, Optional, Tuple
 
 from src.safety.guardrails import INTERNAL_GIT_SUBCOMMANDS, run_validated_subprocess, validate_command_argv
-from src.tools.sandbox_tools import SolariSandboxTool
+from src.tools.sandbox_tools import LocalSandboxTool
 
 
 class GitAnalysisTool:
     """Safe, scoped git inspection and patch testing tool."""
 
     def __init__(self):
-        self.sandbox = SolariSandboxTool()
+        self.sandbox = LocalSandboxTool()
 
     @staticmethod
     def parse_pr_diff(pr_content: str) -> Dict[str, Any]:

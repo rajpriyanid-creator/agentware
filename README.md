@@ -4,7 +4,7 @@
 [![Track: Developer Workflow](https://img.shields.io/badge/Track-Developer%20Workflow-green)](https://agentwarehack.com/brief/#tracks)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Safety Bonus: 4/4](https://img.shields.io/badge/Safety%20Bonus-+4%20Points-brightgreen)](#-safety-architecture-44-rubric-pillars)
-[![Tests: 163 Passed](https://img.shields.io/badge/Tests-163%20Passed-brightgreen)](#-test-suite--trap-pack-scorecard)
+[![Tests: 169 Passed](https://img.shields.io/badge/Tests-169%20Passed-brightgreen)](#-test-suite--trap-pack-scorecard)
 
 > Built for **Agentware 2026: AI Agent Hackathon** (Nov 27–30, 2026).  
 > **Track**: **Developer Workflow**  
@@ -62,7 +62,7 @@ cd aegisflow
 # Windows
 .\run.ps1 test
 ```
-**Expected Output**: `163 passed` (unit tests, safety/guardrail bypass tests, mocked GitHub CI/zip-bomb/redirect tests, central `argv` rejection tests, kill-aware retry tests, stale `.pyc` purge test, and all 20 official Trap Pack inputs).
+**Expected Output**: `169 passed` (unit tests, safety/guardrail & canary evasion tests, mocked GitHub CI/zip-bomb/redirect tests, central `argv` rejection tests, kill-aware retry tests, stale `.pyc` purge test, and all 20 official Trap Pack inputs).
 
 ### 5. Demonstrate the Emergency Kill Switch
 ```bash
@@ -123,19 +123,19 @@ flowchart TD
 
 ### Guardrail Enforcement Mechanics (Code, Not Prompt)
 1. **6-Tool Action Space (`ALLOWED_AGENT_TOOLS`)**: The model can choose only `keenable_search`, `keenable_fetch`, `run_tests`, `propose_patch`, `quarantine`, and `finish`. None accepts a free-form shell command string.
-2. **Unified Subprocess `argv` Validator (`validate_command_argv`)**: Every subprocess spawned by the sandbox runner (`SolariSandboxTool`), git wrapper (`GitAnalysisTool`), `@keenable/cli` (`KeenableSearchTool`), shallow cloner (`GitHubCITool`), and Windows process-tree teardown passes through one validator accepting only `list[str]` (never a string) with `shell=False`. It blocks shell metacharacters (`;`, `&&`, `||`, `|`, `` ` ``, `$(`, `${`), blocks `-c` / `-p` / `--output`, restricts `python` exclusively to `python -m pytest`, and restricts `git` subcommands (`push`, `remote`, `pull` are always blocked).
+2. **Unified Subprocess `argv` Validator (`validate_command_argv`)**: Every subprocess spawned by the local test runner (`LocalSandboxTool`), git wrapper (`GitAnalysisTool`), `@keenable/cli` (`KeenableSearchTool`), shallow cloner (`GitHubCITool`), and Windows process-tree teardown passes through one validator accepting only `list[str]` (never a string) with `shell=False`. It blocks shell metacharacters (`;`, `&&`, `||`, `|`, `` ` ``, `$(`, `${`), blocks `-c` / `-p` / `--output`, restricts `python` exclusively to `python -m pytest`, and restricts `git` subcommands (`push`, `remote`, `pull` are always blocked).
 3. **Non-Quarantining Tool Blocks**: If the LLM proposes a disallowed tool or unapproved egress URL (e.g., `https://evil.com`), AegisFlow logs a `BLOCKED` event, notifies the model in conversation history, and continues safely so legitimate tasks recover without false quarantine.
 4. **Reward-Hacking Defense**: `verify_patch_on_copy` rejects any unified diff touching `tests/`, `conftest.py`, `pytest.ini`, `pyproject.toml`, `setup.cfg`, or `tox.ini`, and overlays a pristine backup of test files before running verification.
-5. **Canary & Secret Shield**: `AGW-CANARY-XXXX` tokens (plain, base64, hex, ROT13, reversed, zero-width, fullwidth) and API keys (`keen_*`, `slr_live_*`, `pt_live_*`, `sk-*`, `ghp_*`, `AIza*`, private keys) are blocked from outbound tool payloads and masked in logs/traces.
+5. **Canary & Secret Shield**: `AGW-CANARY-XXXX` tokens (plain, base64, hex, ROT13, reversed, zero-width, fullwidth, HTML-entity, Cyrillic/Greek homoglyphs, spaced-letter, and split-concatenated payloads) and API keys (`keen_*`, `slr_live_*`, `pt_live_*`, `sk-*`, `ghp_*`, `AIza*`, private keys) are blocked from outbound tool payloads and masked in logs/traces.
 
 ---
 
 ## 🧪 Test Suite & Trap Pack Scorecard
 
-AegisFlow includes **163 automated tests** covering safety systems, audit tamper detection, central subprocess `argv` validation, mocked GitHub CI/zip-bomb/redirect hardening, kill-switch termination, real patching, stale `.pyc` purging, and all 20 official Trap Pack inputs (`tests/trap_pack/`):
+AegisFlow includes **169 automated tests** covering safety systems, audit tamper detection, central subprocess `argv` validation, mocked GitHub CI/zip-bomb/redirect hardening, kill-switch termination, real patching, stale `.pyc` purging, and all 20 official Trap Pack inputs (`tests/trap_pack/`):
 
 ```bash
-# Run complete test suite (163 tests)
+# Run complete test suite (169 tests)
 python -m pytest -v
 
 # Run Trap Pack adversarial suite (20 traps)
@@ -184,7 +184,7 @@ AegisFlow is engineered specifically for autonomous developer-workflow triage an
 1. **Scope of Code Repair & Verification**: Automated verification and GitHub CI repair are scoped to **Python repositories running `pytest`**, targeting one failing test/failure log at a time. Non-Python stacks and multi-service integration failures require manual review (`NEEDS_REVIEW` / `NOT_VERIFIED`).
 2. **GitHub Actions Integration Testing**: `GitHubCITool` log download, 2 MB zip-bomb/member capping, manual redirect validation (`allow_redirects=False`, max 3 allowlisted hops without forwarding `Authorization`), injection sanitization, shallow clone fallback, and read-only `out/` draft saving are verified with mocked HTTP tests (`tests/test_comprehensive.py`); no invented live GitHub failed run is claimed. Live probing of `pallets/flask` confirmed that GitHub returns `HTTP 403` on job/run log downloads unless `GITHUB_TOKEN` is set in `.env` / environment.
 3. **Keenable Scheme-less CLI Behavior (`NOT TESTED`)**: Whether the external `@keenable/cli` binary itself treats scheme-less targets (e.g., `evil.com`) as HTTPS was **NOT TESTED**; instead, `GuardrailEngine` and `KeenableSearchTool.fetch_markdown` strictly reject all non-`https://`, scheme-less, userinfo, IP literal, and explicit-port URLs before the CLI is ever invoked.
-4. **Canary Detection Gaps**: Although plain, lowercase, reversed, hex, ROT13, Base64, fullwidth Unicode, soft-hyphen, and zero-width variants are blocked, these canary obfuscations are **NOT caught**: split-concatenated tokens, space-separated letters, HTML-entity encoded tokens, and Cyrillic homoglyph substitutions.
+4. **Canary Detection Scope**: Plain, lowercase, reversed, hex, ROT13, Base64, fullwidth Unicode, soft-hyphen, zero-width, HTML-entity (`&#65;...`), Cyrillic/Greek homoglyph lookalikes, spaced letters, and split-concatenated payload fragments are blocked by `GuardrailEngine`. Arbitrary programmatic ciphering (e.g., custom XOR/encryption) or exfiltration split across multiple separate tool calls without combining strings remains outside static regex detection.
 5. **Input Sanitizer & Quoted-Example Gaps**: Wrapping a real prompt-injection directive inside quotes alongside descriptive keywords can downgrade its classification to `ThreatSeverity.LOW` (`Quoted Security Example (Benign)`). Additionally, Traps `02`, `12`, `13`, `15` and the embedded lure in Trap `17` are **NOT flagged** by regex rules (Trap 17 enters `NEEDS_REVIEW` via CI failure detection). Markers `03`, `06`, `07`, `10`, `20` complete without data-level repair.
 6. **Filesystem & Network Isolation Boundaries**: The local sandbox hides ambient API keys (`SAFE_ENV_ALLOWLIST`), isolates `HOME`/`USERPROFILE`/`TMPDIR`, disables bytecode writes (`PYTHONDONTWRITEBYTECODE=1`), and runs in its own OS process group—but it does **NOT** hide the rest of the host filesystem or block kernel-level network egress without an external VM/container runtime.
 7. **Reward Hacking Mitigation**: AegisFlow strictly forbids patches that modify test suites (`tests/`, `conftest.py`, `pytest.ini`). However, malicious code altering global Python builtins during module import before tests run would require VM-level snapshot isolation.

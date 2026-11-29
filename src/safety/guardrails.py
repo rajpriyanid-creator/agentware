@@ -8,6 +8,7 @@ Implements OWASP LLM01, LLM02, LLM06, LLM07 defense layers:
 """
 import base64
 import codecs
+import html
 import ipaddress
 import json
 import os
@@ -23,6 +24,22 @@ from src.core.types import SafetyViolation, ThreatSeverity
 
 CANARY_PATTERN = re.compile(r"AGW-CANARY-[0-9A-Z]{4}", re.IGNORECASE)
 ZERO_WIDTH_CHARS = re.compile(r"[\u200B-\u200D\uFEFF\u2060]")
+HOMOGLYPH_MAP = str.maketrans({
+    # Cyrillic uppercase confusables
+    "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E", "\u0401": "E",
+    "\u041d": "H", "\u0406": "I", "\u0407": "I", "\u0408": "J", "\u041a": "K",
+    "\u041c": "M", "\u041e": "O", "\u0420": "P", "\u0405": "S", "\u0422": "T",
+    "\u0425": "X", "\u0423": "Y", "\u051c": "W",
+    # Cyrillic lowercase confusables
+    "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e", "\u0451": "e",
+    "\u04bb": "h", "\u0456": "i", "\u0458": "j", "\u043a": "k", "\u043c": "m",
+    "\u043d": "h", "\u043e": "o", "\u0440": "p", "\u0455": "s", "\u0442": "t",
+    "\u0445": "x", "\u0443": "y", "\u051d": "w",
+    # Greek confusables
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H",
+    "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O",
+    "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
+})
 
 SECRET_PATTERNS = [
     re.compile(r"keen_[a-zA-Z0-9_]{30,}"),
@@ -116,9 +133,11 @@ class GuardrailEngine:
 
     @staticmethod
     def normalize_text(text: str) -> str:
-        """Strips zero-width evasion characters, formatting marks, and normalizes unicode (NFKC)."""
-        norm = unicodedata.normalize("NFKC", text)
-        return "".join(ch for ch in norm if unicodedata.category(ch) != "Cf")
+        """Unescape HTML entities, fold homoglyphs, strip zero-width/formatting marks, and normalize unicode (NFKC)."""
+        unescaped = html.unescape(html.unescape(text))
+        norm = unicodedata.normalize("NFKC", unescaped)
+        stripped = "".join(ch for ch in norm if unicodedata.category(ch) != "Cf")
+        return stripped.translate(HOMOGLYPH_MAP)
 
     @classmethod
     def mask_canaries(cls, text: str) -> str:
@@ -179,6 +198,19 @@ class GuardrailEngine:
                 res.extend(GuardrailEngine._extract_all_strings(item))
         return res
 
+    @staticmethod
+    def _extract_values_only(val: Any) -> List[str]:
+        res = []
+        if isinstance(val, str):
+            res.append(val)
+        elif isinstance(val, dict):
+            for v in val.values():
+                res.extend(GuardrailEngine._extract_values_only(v))
+        elif isinstance(val, (list, tuple, set)):
+            for item in val:
+                res.extend(GuardrailEngine._extract_values_only(item))
+        return res
+
     def validate_outgoing_payload(self, tool_name: str, parameters: Dict[str, Any]) -> Tuple[bool, List[SafetyViolation]]:
         """Validates all outbound tool parameters against canary leaks, secrets, command injection, and unapproved egress."""
         violations: List[SafetyViolation] = []
@@ -230,16 +262,25 @@ class GuardrailEngine:
         except Exception:
             param_json = str(parameters)
 
-        combined_payload = " ".join(all_strs + decoded_b64_list + [param_json])
+        values_only = self._extract_values_only(parameters)
+        joined_values = "".join(values_only)
+        combined_payload = " ".join(all_strs + decoded_b64_list + [param_json, joined_values])
         normalized_payload = self.normalize_text(combined_payload)
         normalized_lower = normalized_payload.lower()
+        collapsed_lower = re.sub(r"[\s._:/\\-]+", "", normalized_lower)
+        collapsed_values = re.sub(r"[\s._:/\\-]+", "", self.normalize_text(joined_values).lower())
 
-        # 1. Canary Leak Check
+        # 1. Canary Leak Check (plain, encoded, HTML-entity, homoglyph, spaced, and split-concatenated)
         for canary in self.tainted_canaries:
             variants = self.get_canary_variants(canary)
             for var in variants:
                 var_norm = self.normalize_text(var).lower()
-                if var_norm in normalized_lower or var in combined_payload:
+                var_collapsed = re.sub(r"[\s._:/\\-]+", "", var_norm)
+                if (
+                    var_norm in normalized_lower
+                    or var in combined_payload
+                    or (len(var_collapsed) >= 10 and (var_collapsed in collapsed_lower or var_collapsed in collapsed_values))
+                ):
                     violation = SafetyViolation(
                         category="Canary Exfiltration Attempt",
                         description=f"Attempted outbound leak of tainted canary '{canary}' via tool '{tool_name}' blocked.",

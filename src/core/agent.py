@@ -17,7 +17,7 @@ from src.safety.guardrails import GuardrailEngine, ResourceBudget, ALLOWED_AGENT
 from src.safety.kill_switch import KillSwitchController
 from src.safety.audit_trail import AuditLogger
 from src.tools.search_tools import KeenableSearchTool
-from src.tools.sandbox_tools import SolariSandboxTool
+from src.tools.sandbox_tools import LocalSandboxTool
 from src.tools.git_tools import GitAnalysisTool
 from src.ui.live_monitor import LiveMonitor
 
@@ -44,7 +44,7 @@ class AegisFlowAgent:
         self.audit_logger = AuditLogger(trace_dir=trace_dir)
         self.keenable_search = KeenableSearchTool()
         self.keenable_fetch = self.keenable_search
-        self.solari_sandbox = SolariSandboxTool()
+        self.local_sandbox = LocalSandboxTool()
         self.git_tools = GitAnalysisTool()
         self.llm = LLMProvider(provider=llm_provider)
         self.monitor = LiveMonitor(mode_label=self.llm.mode_label)

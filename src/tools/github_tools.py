@@ -17,7 +17,7 @@ import requests
 
 from src.safety.guardrails import ALLOWED_EGRESS_DOMAINS, INTERNAL_GIT_SUBCOMMANDS, run_validated_subprocess
 from src.safety.kill_switch import KillSwitchController
-from src.tools.sandbox_tools import SolariSandboxTool
+from src.tools.sandbox_tools import LocalSandboxTool
 
 MAX_LOG_BYTES = 2 * 1024 * 1024  # 2 MB cap matching AegisFlow input gate
 MAX_ZIP_MEMBERS = 200
@@ -242,7 +242,7 @@ class GitHubCITool:
 
             scrubbed_env = {
                 k: os.environ[k]
-                for k in SolariSandboxTool.SAFE_ENV_ALLOWLIST
+                for k in LocalSandboxTool.SAFE_ENV_ALLOWLIST
                 if k in os.environ
             }
             scrubbed_env["GIT_TERMINAL_PROMPT"] = "0"

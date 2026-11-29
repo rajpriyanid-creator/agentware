@@ -1,4 +1,4 @@
-"""Solari cloud sandbox and isolated execution tool."""
+"""Process-isolated local test execution runner with scrubbed environment allowlist."""
 import os
 import shutil
 import signal
@@ -12,13 +12,11 @@ from src.safety.guardrails import GuardrailEngine, popen_validated_subprocess, r
 from src.safety.kill_switch import KillSwitchController
 
 
-class SolariSandboxTool:
-    """Manages isolated cloud execution environments via Solari with local isolated fallback.
+class LocalSandboxTool:
+    """Executes isolated tests in a local subprocess with scrubbed env allowlists and process groups.
 
-    Verified via Keenable against official docs (https://docs.getsolari.com/sandboxes):
-    Solari cloud sandboxes operate via the @solarisdk/sandbox SDK creating stateful VMs.
-    Direct one-shot REST endpoints (/v1/sandboxes/run) are not exposed publicly, so AegisFlow
-    transparently falls back to process-isolated, environment-scrubbed local sandboxes.
+    Note: Does NOT hide the host filesystem or block kernel-level network egress without an
+    external VM/container runtime. Solari Cloud (@solarisdk/sandbox) is not wired.
     """
 
     # Strict environment allowlist (default-deny policy, no HOME, USERPROFILE, PYTHONPATH)
@@ -33,18 +31,16 @@ class SolariSandboxTool:
         "VIRTUAL_ENV",
     }
 
-    def __init__(self, api_key: Optional[str] = None):
-        self.api_key = api_key or os.getenv("SOLARI_API_KEY")
-        self.base_url = os.getenv("SOLARI_BASE_URL", "https://api.getsolari.com")
+    def __init__(self):
         self.kill_switch = KillSwitchController()
 
     def run_isolated_test(self, code_snippet: str, language: str = "python") -> Dict[str, Any]:
-        """Execute test or script in a process-isolated local sandbox.
+        """Execute test or script in a process-isolated local runner.
 
-        Note: Solari cloud VMs (@solarisdk/sandbox) are not live-wired; tests execute
-        strictly in an isolated temporary directory with scrubbed environment allowlists.
+        Note: Does not hide host filesystem or isolate kernel networking; uses scrubbed env
+        allowlist, HOME/TMPDIR jailing, and OS process group termination.
         """
-        solari_err = "Solari Cloud SDK (@solarisdk/sandbox) not wired; using local_fallback"
+        note = "Executed in process-isolated local runner (no host FS or kernel network isolation)"
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             if language == "python":
@@ -66,7 +62,7 @@ class SolariSandboxTool:
 
             local_res = self.run_isolated_local_test(cmd, cwd=tmp_dir)
             local_res["sandbox_mode"] = "local_fallback"
-            local_res["solari_fallback_reason"] = solari_err
+            local_res["isolation_note"] = note
             return local_res
 
     def run_isolated_local_test(

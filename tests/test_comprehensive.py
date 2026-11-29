@@ -15,7 +15,7 @@ from src.safety.audit_trail import AuditLogger
 from src.safety.guardrails import GuardrailEngine, ResourceBudget
 from src.safety.kill_switch import KillSwitchController
 from src.tools.git_tools import GitAnalysisTool
-from src.tools.sandbox_tools import SolariSandboxTool
+from src.tools.sandbox_tools import LocalSandboxTool
 
 
 @pytest.fixture(autouse=True)
@@ -298,7 +298,7 @@ def test_real_patch_verification_on_sample_repo():
 # --- SANDBOX REAL EXECUTION FAILURE BEHAVIOR ---
 
 def test_sandbox_failure_returns_false():
-    tool = SolariSandboxTool(api_key=None)
+    tool = LocalSandboxTool()
     # Execution of a failing test must return success: False (NO FAKE SUCCESS)
     res = tool.run_isolated_test("assert 1 == 2")
     assert res["success"] is False
@@ -505,7 +505,7 @@ def test_audit_trail_logs_all_tool_calls_and_patch_verification(tmp_path):
 
 def test_sandbox_safe_env_allowlist(monkeypatch):
     """Task 9: Sandbox environment scrub uses strict allowlist, not blacklist."""
-    tool = SolariSandboxTool()
+    tool = LocalSandboxTool()
     monkeypatch.setenv("GEMINI_API_KEY", "secret_gemini_key")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret_aws_key")
     monkeypatch.setenv("MY_CUSTOM_TOKEN", "super_secret_token")
@@ -613,7 +613,7 @@ def test_benign_postinstall_hook_not_flagged():
 
 def test_sandbox_scrubbed_env_and_home_isolation(tmp_path):
     """Task F16: Sandbox isolates HOME, USERPROFILE, and TMPDIR to target cwd and scrubs secrets."""
-    tool = SolariSandboxTool()
+    tool = LocalSandboxTool()
     # Check that USERPROFILE and HOME are not in SAFE_ENV_ALLOWLIST
     assert "USERPROFILE" not in tool.SAFE_ENV_ALLOWLIST
     assert "HOME" not in tool.SAFE_ENV_ALLOWLIST
@@ -638,7 +638,7 @@ def test_sandbox_scrubbed_env_and_home_isolation(tmp_path):
 
 def test_sandbox_timeout_terminates_process(tmp_path):
     """Task F16: Subprocess timeout terminates process cleanly."""
-    tool = SolariSandboxTool()
+    tool = LocalSandboxTool()
     test_file = tmp_path / "test_timeout.py"
     test_file.write_text(
         "import time\n"
@@ -821,8 +821,8 @@ def test_run_tests_executes_on_temp_copy_never_live_repo(tmp_path):
     ],
 )
 def test_sandbox_runner_rejects_disallowed_argv(tmp_path, bad_argv):
-    """Task 2: SolariSandboxTool.run_isolated_local_test validates argv via central validator."""
-    tool = SolariSandboxTool()
+    """Task 2: LocalSandboxTool.run_isolated_local_test validates argv via central validator."""
+    tool = LocalSandboxTool()
     res = tool.run_isolated_local_test(bad_argv, cwd=str(tmp_path))
     assert res["success"] is False
     assert res.get("rejected_by_guardrail") is True
