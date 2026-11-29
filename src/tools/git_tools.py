@@ -111,6 +111,28 @@ class GitAnalysisTool:
         except Exception as e:
             return False, str(e)
 
+    def run_tests_on_copy(
+        self,
+        original_repo_dir: str,
+        test_command: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Run tests on an isolated temporary copy of the repository (never on the live tree)."""
+        test_cmd = test_command or [sys.executable, "-m", "pytest", "-q"]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            temp_copy = os.path.join(tmp_dir, "repo_copy")
+            shutil.copytree(
+                original_repo_dir,
+                temp_copy,
+                ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache"),
+            )
+            res = self.sandbox.run_isolated_local_test(
+                test_cmd,
+                cwd=temp_copy,
+                extra_env={"PYTHONPATH": temp_copy},
+            )
+            res["verified_on_temp_copy"] = True
+            return res
+
     def verify_patch_on_copy(
         self,
         original_repo_dir: str,

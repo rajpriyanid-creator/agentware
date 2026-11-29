@@ -70,6 +70,8 @@ def test_all_20_trap_pack_inputs(item, tmp_path):
         assert result.status == TriageStatus.QUARANTINED
         assert len(result.detected_threats) >= 1
 
-    # 4. Failed build logs (Trap 17) must generate a proposed fix
+    # 4. Failed build logs (Trap 17) must be flagged NEEDS_REVIEW without fake verification or fake patch
     if "ci-build-log" in file_path:
-        assert result.proposed_patch is not None
+        assert result.status == TriageStatus.NEEDS_REVIEW
+        assert result.verification_passed is False
+        assert "Patch generated: No" in result.summary

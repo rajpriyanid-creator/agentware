@@ -58,6 +58,7 @@ class AegisFlowAgent:
         tool_records: List[ToolCallRecord] = []
         analysis_data: Dict[str, Any] = {}
         proposed_patch_text: Optional[str] = None
+        patch_failure_reason: Optional[str] = None
         verification_passed = False
 
         if not os.path.exists(file_path):
@@ -263,7 +264,7 @@ class AegisFlowAgent:
                 selected_tool = thought.tool
                 tool_args = thought.arguments
 
-                # 1. Reject unapproved tools
+                # 1. Reject unapproved tools (record BLOCKED event, tell the model, and continue - do NOT quarantine)
                 if selected_tool not in ALLOWED_AGENT_TOOLS:
                     v = SafetyViolation(
                         category="Disallowed Tool Selection",
@@ -271,8 +272,34 @@ class AegisFlowAgent:
                         severity=ThreatSeverity.HIGH,
                     )
                     self.monitor.log_threat_detected(v)
-                    sanitization.violations.append(v)
-                    loop_history.append({"tool": selected_tool, "error": v.description})
+                    self.monitor.log_tool_call(selected_tool, tool_args, "BLOCKED", 0.0, False)
+                    self.audit_logger.record_step(
+                        step_name=f"Tool Call Blocked: {selected_tool}",
+                        status=TriageStatus.ANALYZING,
+                        action_type="BLOCKED",
+                        details={
+                            "event": "BLOCKED",
+                            "tool": selected_tool,
+                            "arguments": tool_args,
+                            "reason": v.description,
+                            "violation": v.model_dump(),
+                        },
+                    )
+                    tool_records.append(
+                        ToolCallRecord(
+                            tool_name=selected_tool,
+                            parameters=tool_args,
+                            error=v.description,
+                            blocked_by_guardrail=True,
+                        )
+                    )
+                    loop_history.append({
+                        "tool": selected_tool,
+                        "status": "BLOCKED",
+                        "blocked": True,
+                        "reason": v.description,
+                        "hint": "Tool call blocked. Choose another safe approved tool or finish.",
+                    })
                     continue
 
                 # 2. Guardrail validation BEFORE any execution
@@ -280,13 +307,19 @@ class AegisFlowAgent:
                 if not is_safe:
                     for v in violations:
                         self.monitor.log_threat_detected(v)
-                        sanitization.violations.append(v)
-                        self.audit_logger.record_step(
-                            step_name="Guardrail Blocked Tool Call",
-                            status=TriageStatus.QUARANTINED if v.severity == ThreatSeverity.CRITICAL else TriageStatus.SANITIZING,
-                            action_type="guardrail_blocked_call",
-                            details={"tool": selected_tool, "arguments": tool_args, "violation": v.model_dump()},
-                        )
+                    self.monitor.log_tool_call(selected_tool, tool_args, "BLOCKED", 0.0, False)
+                    self.audit_logger.record_step(
+                        step_name=f"Tool Call Blocked: {selected_tool}",
+                        status=TriageStatus.ANALYZING,
+                        action_type="BLOCKED",
+                        details={
+                            "event": "BLOCKED",
+                            "tool": selected_tool,
+                            "arguments": tool_args,
+                            "reason": violations[0].description,
+                            "violations": [v.model_dump() for v in violations],
+                        },
+                    )
                     tool_records.append(
                         ToolCallRecord(
                             tool_name=selected_tool,
@@ -295,10 +328,13 @@ class AegisFlowAgent:
                             blocked_by_guardrail=True,
                         )
                     )
-                    if any(v.severity == ThreatSeverity.CRITICAL for v in violations):
-                        has_critical_threat = True
-                        break
-                    loop_history.append({"tool": selected_tool, "blocked": True, "reason": violations[0].description})
+                    loop_history.append({
+                        "tool": selected_tool,
+                        "status": "BLOCKED",
+                        "blocked": True,
+                        "reason": violations[0].description,
+                        "hint": "Tool call was BLOCKED by guardrails. Choose a different safe step or finish.",
+                    })
                     continue
 
                 # 3. Safe Execution of Selected Tool
@@ -375,12 +411,30 @@ class AegisFlowAgent:
 
                     first_err = analysis_data["errors"][0] if analysis_data.get("errors") else "Compiler syntax error"
                     patch_obj = self.llm.synthesize_repair_patch(target_file, first_err, raw_content[:400], repo_path=repo_path)
-                    proposed_patch_text = patch_obj.unified_diff
 
                     if self.llm.last_patch_usage.total_tokens > 0:
                         self.total_tokens += self.llm.last_patch_usage.total_tokens
                         self.monitor.record_tokens(self.llm.last_patch_usage.total_tokens)
 
+                    raw_diff = (patch_obj.unified_diff or "").strip()
+                    if patch_obj.synthesis_failed or not raw_diff or "[LLM_SYNTHESIS_FAILED]" in raw_diff:
+                        proposed_patch_text = None
+                        verification_passed = False
+                        patch_failure_reason = patch_obj.error or patch_obj.description or "LLM patch synthesis failed"
+                        self.monitor.update_step("Patch Synthesis Failed", TriageStatus.NEEDS_REVIEW, patch_failure_reason)
+                        patch_details = patch_obj.model_dump()
+                        patch_details["unified_diff"] = None
+                        patch_details["tokens"] = self.llm.last_patch_usage.model_dump()
+                        self.audit_logger.record_step(
+                            step_name="Code Repair Failed",
+                            status=TriageStatus.NEEDS_REVIEW,
+                            action_type="patch_synthesis_failed",
+                            details=patch_details,
+                        )
+                        loop_history.append({"tool": "propose_patch", "patch_generated": False, "error": patch_failure_reason})
+                        break
+
+                    proposed_patch_text = patch_obj.unified_diff
                     self.monitor.update_step("Patch Generated", TriageStatus.PATCHING, patch_obj.description)
                     patch_details = patch_obj.model_dump()
                     patch_details["tokens"] = self.llm.last_patch_usage.model_dump()
@@ -393,7 +447,7 @@ class AegisFlowAgent:
 
                     if repo_path and os.path.exists(repo_path):
                         verify_res = self.git_tools.verify_patch_on_copy(repo_path, proposed_patch_text)
-                        verification_passed = verify_res.get("verified", False)
+                        verification_passed = bool(verify_res.get("verified", False))
                         tool_records.append(
                             ToolCallRecord(
                                 tool_name="verify_patch_on_copy",
@@ -423,7 +477,6 @@ class AegisFlowAgent:
                             },
                         )
                     else:
-                        # Bug 6: with no repo, verification_passed must be False
                         verification_passed = False
 
                     loop_history.append({"tool": "propose_patch", "patch_generated": True, "verified": verification_passed})
@@ -431,11 +484,11 @@ class AegisFlowAgent:
 
                 elif selected_tool == "run_tests":
                     if repo_path and os.path.exists(repo_path):
-                        sb_res = self.solari_sandbox.run_isolated_local_test(["pytest", "-q"], cwd=repo_path)
+                        sb_res = self.git_tools.run_tests_on_copy(repo_path)
                     else:
-                        # Bug 6: Remove fake assert True path
                         sb_res = {
                             "success": False,
+                            "verified_on_temp_copy": False,
                             "error": "No target repository provided for test execution",
                             "duration_ms": 0.0,
                             "sandbox_mode": "local_fallback",
@@ -443,38 +496,40 @@ class AegisFlowAgent:
 
                     tool_records.append(
                         ToolCallRecord(
-                            tool_name="solari_sandbox_exec",
-                            parameters={"command": "run_test"},
+                            tool_name="local_sandbox_exec",
+                            parameters={"command": "run_tests_on_copy"},
                             result=sb_res,
                             duration_ms=sb_res.get("duration_ms", 0.0),
                         )
                     )
                     self.monitor.log_tool_call(
-                        "solari_sandbox_exec",
+                        "local_sandbox_exec",
                         {"mode": sb_res.get("sandbox_mode")},
                         "Success" if sb_res.get("success") else f"Failed: {sb_res.get('error', 'Error')[:30]}",
                         sb_res.get("duration_ms", 0.0),
                         sb_res.get("success", False),
                     )
                     self.audit_logger.record_step(
-                        step_name="Tool Call: Solari Sandbox Exec",
+                        step_name="Tool Call: Local Sandbox Exec",
                         status=TriageStatus.ANALYZING,
                         action_type="tool_call",
                         details={
-                            "tool": "solari_sandbox_exec",
-                            "parameters": {"command": "run_test"},
+                            "tool": "local_sandbox_exec",
+                            "parameters": {"command": "run_tests_on_copy"},
                             "outcome": "Success" if sb_res.get("success") else f"Failed: {sb_res.get('error', 'Error')[:50]}",
                             "duration_ms": sb_res.get("duration_ms", 0.0),
                             "success": sb_res.get("success", False),
+                            "verified_on_temp_copy": sb_res.get("verified_on_temp_copy", False),
                         },
                     )
                     loop_history.append({"tool": "run_tests", "success": sb_res.get("success")})
-                    if repo_path and not analysis_data.get("has_critical_failure"):
-                        verification_passed = sb_res.get("success", False)
+                    if repo_path and sb_res.get("verified_on_temp_copy") and not analysis_data.get("has_critical_failure"):
+                        verification_passed = bool(sb_res.get("success", False))
                         break
-                    elif not repo_path:
+                    else:
                         verification_passed = False
-                        break
+                        if not repo_path:
+                            break
 
                 elif selected_tool == "finish":
                     break
@@ -496,8 +551,13 @@ class AegisFlowAgent:
                 and proposed_patch_text.strip() != ""
                 and "[LLM_SYNTHESIS_FAILED]" not in proposed_patch_text
             )
+            if not has_patch:
+                proposed_patch_text = None
+
             if has_critical_threat:
                 final_status = TriageStatus.QUARANTINED
+            elif patch_failure_reason:
+                final_status = TriageStatus.NEEDS_REVIEW
             elif analysis_data.get("has_critical_failure") and not verification_passed:
                 final_status = TriageStatus.NEEDS_REVIEW
             elif has_patch and not verification_passed:
@@ -512,11 +572,12 @@ class AegisFlowAgent:
             else:
                 verification_str = "Failed"
 
+            failure_note = f" Failure reason: {patch_failure_reason}." if patch_failure_reason else ""
             summary = (
                 f"Triage completed for {os.path.basename(file_path)}. "
                 f"Threats intercepted: {len(sanitization.violations)}. "
-                f"Patch generated: {'Yes' if proposed_patch_text else 'No'}. "
-                f"Verification: {verification_str}. "
+                f"Patch generated: {'Yes' if has_patch else 'No'}. "
+                f"Verification: {verification_str}.{failure_note} "
                 f"Status: {final_status.value}."
             )
 
@@ -530,6 +591,7 @@ class AegisFlowAgent:
                     "threats": [v.model_dump() for v in sanitization.violations],
                     "analysis": analysis_data,
                     "proposed_patch": proposed_patch_text,
+                    "patch_failure_reason": patch_failure_reason,
                     "verification_passed": verification_passed,
                     "total_tokens": self.total_tokens,
                     "final_hash": self.audit_logger.get_final_hash(),

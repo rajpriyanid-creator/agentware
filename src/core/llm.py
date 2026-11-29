@@ -45,8 +45,10 @@ class CodePatch(BaseModel):
     """Synthesized unified diff code repair."""
     target_file: str
     description: str
-    unified_diff: str
+    unified_diff: Optional[str] = None
     risk_level: str = "LOW"
+    synthesis_failed: bool = False
+    error: Optional[str] = None
 
 
 class LLMUsage(BaseModel):
@@ -198,7 +200,13 @@ Output strictly valid JSON with keys:
     ) -> LLMResponse:
         """Query LLM with backoff retry, prompt injection hygiene, and fallback."""
         if self.kill_switch.is_triggered:
-            return self._offline_fallback_decision(history, f"Aborted by kill switch: {self.kill_switch.abort_reason}")
+            return LLMResponse(
+                decision=None,
+                usage=LLMUsage(),
+                model_name="OFFLINE_FALLBACK",
+                is_offline_fallback=True,
+                error=f"Aborted by kill switch: {self.kill_switch.abort_reason}",
+            )
 
         # Critical threats detected by deterministic sanitizer immediately quarantine
         if threats_found:
@@ -250,7 +258,7 @@ Select the next single tool action to make progress or conclude."""
                     return LLMResponse(
                         decision=self._offline_heuristic_decision(context_summary, threats_found),
                         usage=LLMUsage(),
-                        model_name=self.model_name,
+                        model_name="OFFLINE_FALLBACK",
                         is_offline_fallback=True,
                         error=f"LLM call failed after 3 attempts: {safe_err}",
                     )
@@ -600,13 +608,15 @@ Output strictly valid JSON with keys:
                 self.last_patch_usage = usage
                 return patch
             except Exception as e:
-                # If LLM is configured and fails, NEVER return the hardcoded diff!
+                # If LLM is configured and fails, NEVER return the hardcoded diff or sentinel text in unified_diff!
                 safe_err = self._mask_sensitive_text(str(e))
                 return CodePatch(
                     target_file=target_file,
                     description=f"[LLM_SYNTHESIS_FAILED] Model synthesis failed: {safe_err}",
-                    unified_diff="[LLM_SYNTHESIS_FAILED]",
+                    unified_diff=None,
                     risk_level="HIGH",
+                    synthesis_failed=True,
+                    error=safe_err,
                 )
 
         # 3. ONLY when not configured (OFFLINE_FALLBACK mode):
@@ -651,6 +661,8 @@ Output strictly valid JSON with keys:
         return CodePatch(
             target_file=str(file_path or target_file or "unknown"),
             description="[OFFLINE_FALLBACK] No patch available offline",
-            unified_diff="",
+            unified_diff=None,
             risk_level="MEDIUM",
+            synthesis_failed=False,
+            error="No offline fallback patch available for this failure",
         )
