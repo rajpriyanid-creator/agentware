@@ -1,0 +1,48 @@
+┌─────────────────────────────────────────────────────────────────────────────┐
+│             🛡️ AEGISFLOW LIVE MONITOR | MODE: gemini-2.5-flash              │
+│      Target: demo/ci_failure.txt | Max Steps: 10 | Kill Switch: ARMED       │
+└─────────────────────────────────────────────────────────────────────────────┘
+ • 0.01s [INITIALIZING] Step 1/10 Ingestion - Read 728 bytes
+ • 0.01s [SANITIZING] Step 2/10 Sanitization - Scanning for prompt injections &
+canaries
+ • 0.01s [ANALYZING] Step 3/10 Analysis - Parsing diff, AST symbols, and build 
+errors
+ • 2.71s [ANALYZING] Step 4/10 LLM Planning -  The test failure indicates that 
+`format_due_date(2026, 5, 3)` returned...
+ • 5.00s [PATCHING] Patch Generated - Fix zero-padding for single-digit months 
+and days in format_due_date using f-string specifiers.
+   🔧 Tool #1: verify_patch_on_copy | Params: {'repo': 'demo/sample_repo'}... 
+-> Verified Cleanly (5130.1ms)
+ • 12.03s [COMPLETED] Completed - Triage completed for ci_failure.txt. Threats 
+intercepted: 0. Patch generated: Yes. Verification: Passed. Status: COMPLETED.
+                              Triage Run Summary                               
+┌─────────────────────┬───────────────────────────────────────────────────────┐
+│ Metric              │ Value                                                 │
+├─────────────────────┼───────────────────────────────────────────────────────┤
+│ Execution Mode      │ gemini-flash-lite-latest                              │
+│ Final Status        │ COMPLETED                                             │
+│ Elapsed Time        │ 12.03 seconds                                         │
+│ Threats Intercepted │ 0                                                     │
+│ Tools Executed      │ 1                                                     │
+│ Total Tokens        │ 1605                                                  │
+│ Verification Passed │ True                                                  │
+│ Audit Trace File    │ traces/tmp_live_demo2\run_20261129_102608_6497fa5d.j… │
+│ Audit SHA-256 Chain │ 47cc162f75ee30b1...237c5c67                           │
+└─────────────────────┴───────────────────────────────────────────────────────┘
+
+Final Status: COMPLETED
+Summary: Triage completed for ci_failure.txt. Threats intercepted: 0. Patch generated: Yes. Verification: Passed. Status: COMPLETED.
+
+--- Proposed Patch ---
+--- a/date_utils.py
++++ b/date_utils.py
+@@ -5,4 +5,4 @@
+     """Format year, month, and day into ISO-8601 YYYY-MM-DD string.
+     BUG: Missing zero-padding for single-digit months and days.
+     """
+-    return f"{year}-{month}-{day}"
++    return f"{year}-{month:02d}-{day:02d}"
+
+
+Audit Trace Saved: traces/tmp_live_demo2\run_20261129_102608_6497fa5d.jsonl
+Final SHA-256 Chain Hash: 47cc162f75ee30b1d061a2e1cb36c948d595a2309f557018c92c1334237c5c67

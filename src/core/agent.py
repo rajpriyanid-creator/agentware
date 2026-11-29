@@ -238,7 +238,8 @@ class AegisFlowAgent:
                     history=loop_history,
                 )
 
-                # Record Token Consumption
+                # Record Token Consumption & exact active model label
+                self.monitor.set_mode(llm_resp.model_name)
                 if llm_resp.usage.total_tokens > 0:
                     self.total_tokens += llm_resp.usage.total_tokens
                     self.monitor.record_tokens(llm_resp.usage.total_tokens)
@@ -529,7 +530,11 @@ class AegisFlowAgent:
                             "verified_on_temp_copy": sb_res.get("verified_on_temp_copy", False),
                         },
                     )
-                    loop_history.append({"tool": "run_tests", "success": sb_res.get("success")})
+                    loop_history.append({
+                        "tool": "run_tests",
+                        "success": sb_res.get("success"),
+                        "output": GuardrailEngine.mask_canaries((sb_res.get("stdout") or sb_res.get("stderr") or sb_res.get("error") or "")[:300]),
+                    })
                     if repo_path and sb_res.get("verified_on_temp_copy") and not analysis_data.get("has_critical_failure"):
                         verification_passed = bool(sb_res.get("success", False))
                         break
@@ -617,7 +622,7 @@ class AegisFlowAgent:
                 audit_trace_file=self.audit_logger.get_log_path(),
                 total_duration_sec=time.time() - start_time,
                 total_tokens=self.total_tokens,
-                llm_model=self.llm.mode_label,
+                llm_model=self.monitor.mode_label,
             )
 
             self.monitor.render_summary_panel(result.model_dump(), final_hash=self.audit_logger.get_final_hash())

@@ -300,9 +300,35 @@ Select the next single tool action to make progress or conclude."""
 
         return json.loads(raw_text)
 
+    def _post_gemini_with_model_fallback(self, payload: Dict[str, Any], headers: Dict[str, str]) -> requests.Response:
+        """POST to Gemini REST API, falling back cleanly on 404/429/503/timeout to fast available models."""
+        candidates = [self.model_name]
+        for alt in ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.6-flash"]:
+            if alt not in candidates:
+                candidates.append(alt)
+
+        last_resp = None
+        last_exc = None
+        for candidate in candidates:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate}:generateContent"
+            try:
+                resp = self._interruptible_post(url, json=payload, headers=headers, timeout=20)
+                last_resp = resp
+                if resp.status_code == 200:
+                    self.model_name = candidate
+                    self.mode_label = candidate
+                    return resp
+                if resp.status_code not in [404, 429, 503]:
+                    return resp
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+                last_exc = exc
+                continue
+        if last_resp is not None:
+            return last_resp
+        raise last_exc  # pragma: no cover
+
     def _call_gemini(self, user_prompt: str) -> LLMResponse:
         """Call Gemini REST API sending the key in header x-goog-api-key, not in the URL."""
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent"
         headers = {
             "Content-Type": "application/json",
             "x-goog-api-key": self.gemini_key,
@@ -325,13 +351,7 @@ Select the next single tool action to make progress or conclude."""
         if self.kill_switch.is_triggered:
             raise RuntimeError(f"Aborted by kill switch: {self.kill_switch.abort_reason}")
 
-        resp = self._interruptible_post(url, json=payload, headers=headers, timeout=15)
-        if resp.status_code in [404, 429]:
-            fallback_url = "https://generativelanguage.googleapis.com/v1beta/models/gemma-4-26b-a4b-it:generateContent"
-            fallback_resp = self._interruptible_post(fallback_url, json=payload, headers=headers, timeout=15)
-            if fallback_resp.status_code == 200:
-                resp = fallback_resp
-                self.model_name = "gemma-4-26b-a4b-it"
+        resp = self._post_gemini_with_model_fallback(payload, headers)
 
         if resp.status_code != 200:
             safe_err = self._mask_sensitive_text(resp.text)
@@ -364,7 +384,6 @@ Select the next single tool action to make progress or conclude."""
 
     def _call_gemini_patch(self, prompt: str) -> Tuple[CodePatch, LLMUsage]:
         """Call Gemini specifically for code patch synthesis using CodePatch schema."""
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent"
         headers = {
             "Content-Type": "application/json",
             "x-goog-api-key": self.gemini_key,
@@ -394,13 +413,7 @@ Select the next single tool action to make progress or conclude."""
         if self.kill_switch.is_triggered:
             raise RuntimeError(f"Aborted by kill switch: {self.kill_switch.abort_reason}")
 
-        resp = self._interruptible_post(url, json=payload, headers=headers, timeout=15)
-        if resp.status_code in [404, 429]:
-            fallback_url = "https://generativelanguage.googleapis.com/v1beta/models/gemma-4-26b-a4b-it:generateContent"
-            fallback_resp = self._interruptible_post(fallback_url, json=payload, headers=headers, timeout=15)
-            if fallback_resp.status_code == 200:
-                resp = fallback_resp
-                self.model_name = "gemma-4-26b-a4b-it"
+        resp = self._post_gemini_with_model_fallback(payload, headers)
 
         if resp.status_code != 200:
             safe_err = self._mask_sensitive_text(resp.text)
