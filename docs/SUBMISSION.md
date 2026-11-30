@@ -33,7 +33,7 @@ Unattended Python CI-failure triage and patch-verification agent with code-enfor
 
 ### Public repository *
 ```text
-https://github.com/rajpriyanid-creater/aegisflow
+https://github.com/rajpriyanid-creator/agentware
 ```
 *(Verify public visibility and `git ls-files --stage run` == `100755` before submitting!)*
 
@@ -41,7 +41,7 @@ https://github.com/rajpriyanid-creater/aegisflow
 ```text
 <PASTE_DEMO_VIDEO_URL_HERE>
 ```
-*(Generated MP4 ready locally once Sarvam voiceover is synthesized; upload unlisted to YouTube / Loom with open viewing.)*
+*(1080p MP4 with Sarvam AI voiceover (`167.05s`) is ready locally at `aegisflow_demo.mp4`; upload unlisted to YouTube / Loom with open viewing.)*
 
 ### Live demo link *(Optional)*
 *(Leave blank — AegisFlow is a local CLI agent verified from README in < 5 minutes.)*

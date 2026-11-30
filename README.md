@@ -20,16 +20,16 @@ AegisFlow is an autonomous software engineering and security triage agent. Given
 
 **Linux / macOS (Ubuntu 24.04+):**
 ```bash
-git clone https://github.com/rajpriyanid-creater/aegisflow.git
-cd aegisflow
+git clone https://github.com/rajpriyanid-creator/agentware.git
+cd agentware
 ./run test
 ```
 *(`./run` automatically creates `.venv/`, installs pinned `requirements.txt`, and executes commands inside `.venv`. Or manually: `python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt`.)*
 
 **Windows (PowerShell):**
 ```powershell
-git clone https://github.com/rajpriyanid-creater/aegisflow.git
-cd aegisflow
+git clone https://github.com/rajpriyanid-creator/agentware.git
+cd agentware
 .\run.ps1 test
 ```
 
