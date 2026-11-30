@@ -39,9 +39,9 @@ https://github.com/rajpriyanid-creator/agentware
 
 ### Demo video, 3 minutes or less *
 ```text
-<PASTE_DEMO_VIDEO_URL_HERE>
+https://youtu.be/NSOWI2ePhMc
 ```
-*(1080p MP4 with Sarvam AI voiceover (`167.05s`) is ready locally at `aegisflow_demo.mp4`; upload unlisted to YouTube / Loom with open viewing.)*
+*(Unlisted 1080p MP4 with Sarvam AI voiceover, 2:47 / 167.05s, HD & checks passed on Nov 30, 2026.)*
 
 ### Live demo link *(Optional)*
 *(Leave blank — AegisFlow is a local CLI agent verified from README in < 5 minutes.)*
